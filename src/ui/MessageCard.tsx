@@ -159,11 +159,11 @@ export const MessageCard: React.FC<MessageCardProps> = React.memo(
           <div className="rt-card-identity">
             <span className={`rt-avatar is-${msg.speaker}`}>
               {msg.speaker === 'user' ? (
-                <UserIcon size={12} />
+                <UserIcon size={13} />
               ) : msg.speaker === 'agy' ? (
-                <SparkleIcon size={12} />
+                <SparkleIcon size={13} />
               ) : (
-                <TerminalIcon size={12} />
+                <TerminalIcon size={13} />
               )}
             </span>
 
