@@ -7,16 +7,8 @@ interface IconProps {
 
 export const BrandLogo: React.FC<IconProps> = ({ size = 24, className }) => {
   const uid = useId().replace(/:/g, '');
-  const clipId = `rt-clip-${uid}`;
   const bgId = `rt-bg-${uid}`;
-  const rimId = `rt-rim-${uid}`;
-  const sheenId = `rt-sheen-${uid}`;
   const bubId = `rt-bub-${uid}`;
-  const figId = `rt-fig-${uid}`;
-  const tblId = `rt-tbl-${uid}`;
-  const blurId = `rt-blur-${uid}`;
-  const shId = `rt-sh-${uid}`;
-  const shSoftId = `rt-shs-${uid}`;
   const maskId = `rt-mask-${uid}`;
   const isSmall = size <= 30;
 
@@ -30,163 +22,76 @@ export const BrandLogo: React.FC<IconProps> = ({ size = 24, className }) => {
       aria-hidden="true"
     >
       <defs>
-        <clipPath id={clipId}>
-          <rect x="12" y="12" width="104" height="104" rx="26" />
-        </clipPath>
-        <linearGradient id={bgId} x1="14" y1="12" x2="114" y2="116" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFFFFF" />
-          <stop offset="52%" stopColor="#F0F4F9" />
-          <stop offset="100%" stopColor="#DCE5F2" />
+        <linearGradient id={bgId} x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FAFBFD" />
+          <stop offset="100%" stopColor="#EBF0F7" />
         </linearGradient>
-        <linearGradient id={rimId} x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.95" />
-          <stop offset="60%" stopColor="#CBD5E1" stopOpacity="0.35" />
-          <stop offset="100%" stopColor="#94A3B8" stopOpacity="0.45" />
+        <linearGradient id={bubId} x1="36" y1="24" x2="92" y2="88" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#323F54" />
+          <stop offset="100%" stopColor="#222C3D" />
         </linearGradient>
-        <linearGradient id={sheenId} x1="64" y1="12" x2="64" y2="66" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.55" />
-          <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
-        </linearGradient>
-        <linearGradient id={bubId} x1="40" y1="22" x2="88" y2="86" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#475B7A" />
-          <stop offset="50%" stopColor="#334155" />
-          <stop offset="100%" stopColor="#1E293B" />
-        </linearGradient>
-        <filter id={blurId} x="-30%" y="-30%" width="160%" height="160%">
-          <feGaussianBlur stdDeviation="14" />
-        </filter>
-        <filter id={shId} x="-20%" y="-20%" width="140%" height="150%">
-          <feDropShadow dx="0" dy="3" stdDeviation="3.2" floodColor="#1E293B" floodOpacity="0.24" />
-        </filter>
         {!isSmall && (
-          <>
-            <linearGradient id={figId} x1="64" y1="56" x2="64" y2="96" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#94A3B8" />
-              <stop offset="100%" stopColor="#64748B" />
-            </linearGradient>
-            <linearGradient id={tblId} x1="25" y1="88" x2="103" y2="105" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#64748B" />
-              <stop offset="100%" stopColor="#475569" />
-            </linearGradient>
-            <filter id={shSoftId} x="-20%" y="-20%" width="140%" height="150%">
-              <feDropShadow dx="0" dy="2" stdDeviation="2.2" floodColor="#1E293B" floodOpacity="0.17" />
-            </filter>
-            <mask id={maskId}>
-              <rect x="0" y="0" width="128" height="128" fill="white" />
-              <path
-                d="M34 89.2 C36.5 95.8 49.5 98.4 64 98.4 C78.5 98.4 91.5 95.8 94 89.2"
-                stroke="black"
-                strokeWidth="4.4"
-                strokeLinecap="round"
-              />
-            </mask>
-          </>
+          <mask id={maskId}>
+            <rect x="0" y="0" width="128" height="128" fill="white" />
+            <path
+              d="M34 89.2 C36.5 95.8 49.5 98.4 64 98.4 C78.5 98.4 91.5 95.8 94 89.2"
+              stroke="black"
+              strokeWidth="4.4"
+              strokeLinecap="round"
+            />
+          </mask>
         )}
       </defs>
 
-      {/* Clipped Satin Ceramic Tile + Soft Pastel Light Bloom */}
-      <g clipPath={`url(#${clipId})`}>
-        <rect x="12" y="12" width="104" height="104" fill={`url(#${bgId})`} />
-        <circle cx="28" cy="26" r="34" fill="#BAE6FD" opacity="0.45" filter={`url(#${blurId})`} />
-        <circle cx="102" cy="96" r="36" fill="#DDD6FE" opacity="0.35" filter={`url(#${blurId})`} />
-        <circle cx="100" cy="28" r="24" fill="#A7F3D0" opacity="0.32" filter={`url(#${blurId})`} />
-        <ellipse cx="64" cy="18" rx="52" ry="26" fill={`url(#${sheenId})`} />
-      </g>
-      <rect x="13" y="13" width="102" height="102" rx="25" stroke={`url(#${rimId})`} strokeWidth="2" />
+      <rect x="12" y="12" width="104" height="104" rx="26" fill={`url(#${bgId})`} />
+      <rect x="13" y="13" width="102" height="102" rx="25" stroke="rgba(30,41,59,0.12)" strokeWidth="2" />
 
       {isSmall ? (
-        /* Optical Small Variant (<= 30px): Crisp Tactile Speech Bubble with 3-party dots */
-        <g filter={`url(#${shId})`}>
-          <rect
-            x="24"
-            y="29"
-            width="80"
-            height="54"
-            rx="22"
-            fill={`url(#${bubId})`}
-            stroke="rgba(255,255,255,0.26)"
-            strokeWidth="2"
-          />
-          <path d="M52.5 81 Q62.2 96 64 97.2 Q65.8 96 75.5 81 Z" fill="#2B3A55" />
-          <path
-            d="M40 35 H88"
-            stroke="rgba(255,255,255,0.55)"
-            strokeWidth="2.4"
-            strokeLinecap="round"
-            opacity="0.32"
-          />
-          <circle cx="44" cy="56" r="6.4" fill="#7DD3FC" />
-          <circle cx="64" cy="56" r="6.4" fill="#FCD34D" />
-          <circle cx="84" cy="56" r="6.4" fill="#6EE7B7" />
+        <g>
+          <rect x="24" y="30" width="80" height="54" rx="22" fill={`url(#${bubId})`} />
+          <path d="M52.5 81 Q62.2 96 64 97.2 Q65.8 96 75.5 81 Z" fill="#222C3D" />
+          <circle cx="44" cy="57" r="6.4" fill="#60A5FA" />
+          <circle cx="64" cy="57" r="6.4" fill="#FBBF24" />
+          <circle cx="84" cy="57" r="6.4" fill="#34D399" />
         </g>
       ) : (
-        /* Optical Large Variant (> 30px): Full Satin Ceramic Three-Person Roundtable */
         <g>
-          <g filter={`url(#${shId})`}>
-            <rect
-              x="46"
-              y="24.5"
-              width="36"
-              height="22.5"
-              rx="11.25"
-              fill={`url(#${bubId})`}
-              stroke="rgba(255,255,255,0.26)"
-              strokeWidth="1.3"
-            />
-            <path d="M59.2 46.2 L64 53.2 L68.8 46.2 Z" fill="#2B3A55" />
-            <circle cx="55.6" cy="35.8" r="2.45" fill="#FCD34D" />
-            <circle cx="64" cy="35.8" r="2.45" fill="#FCD34D" />
-            <circle cx="72.4" cy="35.8" r="2.45" fill="#FCD34D" />
+          <rect x="46" y="24.5" width="36" height="22.5" rx="11.25" fill={`url(#${bubId})`} />
+          <path d="M59.2 46.2 L64 53.2 L68.8 46.2 Z" fill="#222C3D" />
+          <circle cx="55.6" cy="35.8" r="2.45" fill="#FBBF24" />
+          <circle cx="64" cy="35.8" r="2.45" fill="#FBBF24" />
+          <circle cx="72.4" cy="35.8" r="2.45" fill="#FBBF24" />
 
-            <rect
-              x="21.5"
-              y="38.5"
-              width="24"
-              height="17"
-              rx="8.5"
-              fill={`url(#${bubId})`}
-              stroke="rgba(255,255,255,0.26)"
-              strokeWidth="1.2"
-            />
-            <path d="M35.2 54.5 L40.5 60 L41.8 54 Z" fill="#2B3A55" />
-            <circle cx="29.6" cy="47" r="2.25" fill="#7DD3FC" />
-            <circle cx="37.4" cy="47" r="2.25" fill="#7DD3FC" />
+          <rect x="21.5" y="38.5" width="24" height="17" rx="8.5" fill={`url(#${bubId})`} />
+          <path d="M35.2 54.5 L40.5 60 L41.8 54 Z" fill="#222C3D" />
+          <circle cx="29.6" cy="47" r="2.25" fill="#60A5FA" />
+          <circle cx="37.4" cy="47" r="2.25" fill="#60A5FA" />
 
-            <rect
-              x="82.5"
-              y="38.5"
-              width="24"
-              height="17"
-              rx="8.5"
-              fill={`url(#${bubId})`}
-              stroke="rgba(255,255,255,0.26)"
-              strokeWidth="1.2"
-            />
-            <path d="M92.8 54.5 L87.5 60 L86.2 54 Z" fill="#2B3A55" />
-            <circle cx="90.6" cy="47" r="2.25" fill="#6EE7B7" />
-            <circle cx="98.4" cy="47" r="2.25" fill="#6EE7B7" />
-          </g>
+          <rect x="82.5" y="38.5" width="24" height="17" rx="8.5" fill={`url(#${bubId})`} />
+          <path d="M92.8 54.5 L87.5 60 L86.2 54 Z" fill="#222C3D" />
+          <circle cx="90.6" cy="47" r="2.25" fill="#34D399" />
+          <circle cx="98.4" cy="47" r="2.25" fill="#34D399" />
 
           <path
             d="M43 85.4 C50 82.6 78 82.6 85 85.4"
-            stroke="rgba(71,85,105,0.36)"
+            stroke="rgba(100,116,139,0.42)"
             strokeWidth="3.6"
             strokeLinecap="round"
           />
 
-          <g mask={`url(#${maskId})`} filter={`url(#${shSoftId})`}>
-            <circle cx="64" cy="64" r="6.8" fill={`url(#${figId})`} />
-            <path d="M52.5 84.6 V80 C52.5 75.3 56.5 73 64 73 C71.5 73 75.5 75.3 75.5 80 V84.6 Z" fill={`url(#${figId})`} />
+          <g mask={`url(#${maskId})`}>
+            <circle cx="64" cy="64" r="6.8" fill="#74849B" />
+            <path d="M52.5 84.6 V80 C52.5 75.3 56.5 73 64 73 C71.5 73 75.5 75.3 75.5 80 V84.6 Z" fill="#74849B" />
 
-            <circle cx="35.5" cy="69.5" r="6.4" fill={`url(#${figId})`} />
-            <path d="M25.5 91.5 V86.5 C25.5 81.2 29.3 78.2 35.2 78.2 C39.8 78.2 43 80.5 45.2 85.5 L48.2 92.2 L25.5 92.2 Z" fill={`url(#${figId})`} />
+            <circle cx="35.5" cy="69.5" r="6.4" fill="#74849B" />
+            <path d="M25.5 91.5 V86.5 C25.5 81.2 29.3 78.2 35.2 78.2 C39.8 78.2 43 80.5 45.2 85.5 L48.2 92.2 L25.5 92.2 Z" fill="#74849B" />
 
-            <circle cx="92.5" cy="69.5" r="6.4" fill={`url(#${figId})`} />
-            <path d="M102.5 91.5 V86.5 C102.5 81.2 98.7 78.2 92.8 78.2 C88.2 78.2 85 80.5 82.8 85.5 L79.8 92.2 L102.5 92.2 Z" fill={`url(#${figId})`} />
+            <circle cx="92.5" cy="69.5" r="6.4" fill="#74849B" />
+            <path d="M102.5 91.5 V86.5 C102.5 81.2 98.7 78.2 92.8 78.2 C88.2 78.2 85 80.5 82.8 85.5 L79.8 92.2 L102.5 92.2 Z" fill="#74849B" />
 
             <path
               d="M25.5 90.8 C25.5 99.6 42.5 104.2 64 104.2 C85.5 104.2 102.5 99.6 102.5 90.8 C102.5 89.6 101.5 88.8 100.4 89.2 C97.6 94.8 83 98.2 64 98.2 C45 98.2 30.4 94.8 27.6 89.2 C26.5 88.8 25.5 89.6 25.5 90.8 Z"
-              fill={`url(#${tblId})`}
+              fill="#55657B"
             />
           </g>
         </g>
