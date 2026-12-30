@@ -1,0 +1,12 @@
+{
+  "name": "roundtable",
+  "displayName": "Roundtable · AGY × Codex",
+  "version": "0.1.0",
+  "description": "Three-way AI roundtable between You, AGY, and local Codex CLI — parallel independent replies, auto turn-taking relay debates, headless AGY sessions, and live model/effort/sandbox switching.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开圆桌会议，让 AGY 和 Codex 并行评审当前项目的架构",
+    "开启三方圆桌，讨论一下这个技术方案的利弊与风险",
+    "打开圆桌面板，让 AGY 和 Codex 先独立作答再互评一轮"
+  ]
+}

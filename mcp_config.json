@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "roundtable": {
+      "command": "/bin/bash",
+      "args": ["${PLUGIN_ROOT}/bin/start-server.sh", "--data-dir", "${PLUGIN_DATA}"]
+    }
+  }
+}
