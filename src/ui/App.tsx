@@ -88,6 +88,33 @@ function shortenPath(p: string): string {
   return `…/${parts.slice(-2).join('/')}`;
 }
 
+function normalizeWsClient(p?: string | null): string {
+  return (p || '').trim().replace(/\/+$/, '');
+}
+
+function sameWsClient(a?: string | null, b?: string | null): boolean {
+  const na = normalizeWsClient(a);
+  const nb = normalizeWsClient(b);
+  return Boolean(na && nb && na === nb);
+}
+
+function folderLabel(p?: string | null): string {
+  const norm = normalizeWsClient(p);
+  if (!norm) return '';
+  return norm.split('/').filter(Boolean).pop() || norm;
+}
+
+function makeClientId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `rt_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    }
+  } catch {
+    // fallback below
+  }
+  return `rt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
 function formatRoundTime(iso?: string): string {
   if (!iso) return '';
   try {
@@ -171,8 +198,41 @@ export const AppView: React.FC = () => {
 
   const revisionRef = useRef<number>(0);
   const roomIdRef = useRef<string | undefined>(undefined);
+  const clientIdRef = useRef<string>(makeClientId());
+  const canMessageAgyRef = useRef<boolean>(true);
+  const toolResultReceivedRef = useRef<boolean>(false);
+  const panelWorkspaceRef = useRef<string | undefined>(undefined);
+  const [panelWorkspace, setPanelWorkspace] = useState<string | undefined>(undefined);
+  const includeAllProjectsRef = useRef<boolean>(false);
+  const [includeAllProjects, setIncludeAllProjects] = useState<boolean>(false);
   const triggeringFollowupRef = useRef<string | null>(null);
   const advancingRelayRef = useRef<string | null>(null);
+
+  const lockPanelWorkspace = useCallback((ws?: string) => {
+    const norm = normalizeWsClient(ws);
+    if (!norm) return;
+    panelWorkspaceRef.current = norm;
+    setPanelWorkspace(norm);
+  }, []);
+
+  const scopeArgs = useCallback(
+    () => ({
+      clientId: clientIdRef.current,
+      scopeWorkspace: panelWorkspaceRef.current,
+      includeAllProjects: includeAllProjectsRef.current,
+    }),
+    [],
+  );
+
+  const isCrossProject = useMemo(() => {
+    if (!canMessageAgy || !panelWorkspace || !room) return false;
+    const roomWs = room.projectPath || room.cwd;
+    if (!roomWs) return false;
+    return !sameWsClient(roomWs, panelWorkspace);
+  }, [canMessageAgy, panelWorkspace, room]);
+
+  const isCrossProjectRef = useRef<boolean>(false);
+  isCrossProjectRef.current = isCrossProject;
 
   const applyPayload = useCallback((payload: RoundtableStatePayload | null) => {
     if (!payload || payload.unchanged) return;
@@ -237,6 +297,7 @@ export const AppView: React.FC = () => {
           setBannerError(errMsg);
           if (opts?.messageId) {
             const errState = await callTool<RoundtableStatePayload>('rt_attach_agy_session', {
+              ...scopeArgs(),
               roomId: opts.roomId ?? roomIdRef.current,
               messageId: opts.messageId,
               error: errMsg,
@@ -257,6 +318,7 @@ export const AppView: React.FC = () => {
               : undefined;
           if (headlessConvId) {
             const attached = await callTool<RoundtableStatePayload>('rt_attach_agy_session', {
+              ...scopeArgs(),
               roomId: opts.roomId ?? roomIdRef.current,
               messageId: opts.messageId,
               headlessConversationId: headlessConvId,
@@ -270,6 +332,7 @@ export const AppView: React.FC = () => {
         if (opts?.messageId) {
           try {
             const errState = await callTool<RoundtableStatePayload>('rt_attach_agy_session', {
+              ...scopeArgs(),
               roomId: opts.roomId ?? roomIdRef.current,
               messageId: opts.messageId,
               error: `唤醒 AGY 失败：${errMsg}`,
@@ -281,19 +344,40 @@ export const AppView: React.FC = () => {
         }
       }
     },
-    [applyPayload, callTool],
+    [applyPayload, callTool, scopeArgs],
   );
 
   // Connect MCP App SDK
   useEffect(() => {
     let mounted = true;
+    let fallbackTimer: number | undefined;
     const app = new App({ name: 'Roundtable', version: '0.2.0' }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
       if (!mounted) return;
       const payload = extractStructured<RoundtableStatePayload>(result);
-      if (payload) applyPayload(payload);
+      if (!payload) return;
+      toolResultReceivedRef.current = true;
+      const ws = payload.scopeWorkspace || payload.room?.projectPath || payload.room?.cwd;
+      if (ws && (!panelWorkspaceRef.current || canMessageAgyRef.current)) {
+        lockPanelWorkspace(ws);
+      }
+      applyPayload(payload);
+
+      // Hydrate full history if roundtable_open returned a truncated snapshot (revision === 0)
+      if (payload.revision === 0 && payload.room?.id) {
+        void callTool<RoundtableStatePayload>('rt_get_state', {
+          roomId: payload.room.id,
+          scopeWorkspace: ws || panelWorkspaceRef.current,
+          includeAllProjects: includeAllProjectsRef.current,
+          clientId: clientIdRef.current,
+        })
+          .then((full) => {
+            if (mounted && full) applyPayload(full);
+          })
+          .catch(() => {});
+      }
     };
 
     app.onhostcontextchanged = (ctx) => {
@@ -314,12 +398,38 @@ export const AppView: React.FC = () => {
 
         const caps = app.getHostCapabilities();
         const supportsMsg = Boolean(caps?.message);
+        canMessageAgyRef.current = supportsMsg;
         setCanMessageAgy(supportsMsg);
-        if (!supportsMsg) setTarget('codex');
+        if (!supportsMsg) {
+          setTarget('codex');
+          includeAllProjectsRef.current = true;
+          setIncludeAllProjects(true);
+        }
 
         setConnected(true);
-        const initial = await callTool<RoundtableStatePayload>('rt_get_state', {});
-        if (mounted && initial) applyPayload(initial);
+
+        // Wait briefly for host ontoolresult (from roundtable_open) so we NEVER race with a bare rt_get_state({})
+        fallbackTimer = window.setTimeout(async () => {
+          if (!mounted || toolResultReceivedRef.current) return;
+          try {
+            const initial = await callTool<RoundtableStatePayload>('rt_get_state', {
+              roomId: roomIdRef.current,
+              scopeWorkspace: panelWorkspaceRef.current,
+              includeAllProjects: includeAllProjectsRef.current,
+              clientId: clientIdRef.current,
+            });
+            if (!mounted || !initial) return;
+            const ws = initial.scopeWorkspace || initial.room?.projectPath || initial.room?.cwd;
+            if (supportsMsg && ws && !panelWorkspaceRef.current) {
+              lockPanelWorkspace(ws);
+            }
+            applyPayload(initial);
+          } catch (err) {
+            if (mounted) {
+              setBannerError(err instanceof Error ? err.message : String(err));
+            }
+          }
+        }, 120);
       } catch (err) {
         if (mounted) {
           setBannerError(err instanceof Error ? err.message : String(err));
@@ -329,8 +439,9 @@ export const AppView: React.FC = () => {
 
     return () => {
       mounted = false;
+      if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
     };
-  }, [applyPayload, callTool]);
+  }, [applyPayload, callTool, lockPanelWorkspace]);
 
   // Global keyboard shortcut: Cmd/Ctrl + K toggles search bar
   useEffect(() => {
@@ -378,11 +489,24 @@ export const AppView: React.FC = () => {
       if (cancelled) return;
       try {
         const res = await callTool<RoundtableStatePayload>('rt_get_state', {
+          ...scopeArgs(),
           roomId: roomIdRef.current,
           sinceRevision: revisionRef.current,
         });
         if (!cancelled && res) {
           applyPayload(res);
+
+          // Hard client-side guard: never dispatch followups or relay batons for a cross-project room!
+          const resRoomWs = res.room?.projectPath || res.room?.cwd;
+          const crossProjNow =
+            isCrossProjectRef.current ||
+            Boolean(
+              canMessageAgy &&
+                panelWorkspaceRef.current &&
+                resRoomWs &&
+                !sameWsClient(resRoomWs, panelWorkspaceRef.current),
+            );
+          if (crossProjNow) return;
 
           if (
             res.readyFollowup &&
@@ -397,7 +521,10 @@ export const AppView: React.FC = () => {
                 agyPrompt?: string;
                 agyMessageId?: string;
                 agySessionMode?: AgySessionMode;
-              }>('rt_trigger_followup', { roomId: res.readyFollowup.roomId });
+              }>('rt_trigger_followup', {
+                ...scopeArgs(),
+                roomId: res.readyFollowup.roomId,
+              });
               if (follow?.state) applyPayload(follow.state);
               if (follow?.agyPrompt) {
                 await sendToAgy(follow.agyPrompt, {
@@ -424,12 +551,13 @@ export const AppView: React.FC = () => {
                   agySessionMode?: AgySessionMode;
                   messageId?: string;
                 }>('rt_advance_relay', {
+                  ...scopeArgs(),
                   roomId: res.readyRelay.roomId,
                   relayId: res.readyRelay.relayId,
                   expectedCompletedSteps: res.readyRelay.completedSteps,
                 });
                 if (adv?.state) applyPayload(adv.state);
-                if (adv?.agyPrompt && canMessageAgy) {
+                if (adv?.dispatched && adv?.agyPrompt && canMessageAgy) {
                   await sendToAgy(adv.agyPrompt, {
                     mode: adv.agySessionMode,
                     roomId: res.readyRelay.roomId,
@@ -451,7 +579,7 @@ export const AppView: React.FC = () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [connected, hasActiveRun, canMessageAgy, callTool, applyPayload, sendToAgy]);
+  }, [connected, hasActiveRun, canMessageAgy, callTool, applyPayload, sendToAgy, scopeArgs]);
 
   // Smart auto-scroll
   const isFiltering = Boolean(searchQuery.trim() || speakerFilter !== 'all');
@@ -488,20 +616,60 @@ export const AppView: React.FC = () => {
       setBannerError(null);
       try {
         const updated = await callTool<RoundtableStatePayload>('rt_update_settings', {
+          ...scopeArgs(),
           roomId: room.id,
           ...patch,
         });
+        if (updated?.room && typeof patch.cwd === 'string' && patch.cwd.trim()) {
+          lockPanelWorkspace(updated.room.projectPath || updated.room.cwd);
+        }
         applyPayload(updated);
       } catch (err) {
         setBannerError(err instanceof Error ? err.message : String(err));
       }
     },
-    [room, callTool, applyPayload],
+    [room, callTool, applyPayload, scopeArgs, lockPanelWorkspace],
   );
+
+  const handleReturnToProject = useCallback(async () => {
+    if (!panelWorkspaceRef.current) return;
+    setBannerError(null);
+    includeAllProjectsRef.current = false;
+    setIncludeAllProjects(false);
+    roomIdRef.current = undefined;
+    revisionRef.current = 0;
+    try {
+      const res = await callTool<RoundtableStatePayload>('rt_get_state', {
+        scopeWorkspace: panelWorkspaceRef.current,
+        includeAllProjects: false,
+        clientId: clientIdRef.current,
+      });
+      if (res) applyPayload(res);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  }, [callTool, applyPayload]);
+
+  const handleToggleAllProjects = useCallback(async () => {
+    const next = !includeAllProjectsRef.current;
+    includeAllProjectsRef.current = next;
+    setIncludeAllProjects(next);
+    try {
+      const res = await callTool<RoundtableStatePayload>('rt_get_state', {
+        roomId: roomIdRef.current,
+        scopeWorkspace: panelWorkspaceRef.current,
+        includeAllProjects: next,
+        clientId: clientIdRef.current,
+      });
+      if (res) applyPayload(res);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  }, [callTool, applyPayload]);
 
   const handleSend = async (overrideText?: string) => {
     const rawText = (overrideText ?? input).trim();
-    if (!rawText || !room || sending) return;
+    if (!rawText || !room || sending || isCrossProject) return;
 
     let finalContent = rawText;
     if (overrideText === undefined && quoted) {
@@ -519,6 +687,7 @@ export const AppView: React.FC = () => {
 
     try {
       const res = await callTool<SendTurnResponse>('rt_user_send', {
+        ...scopeArgs(),
         roomId: room.id,
         content: finalContent,
         target,
@@ -534,6 +703,7 @@ export const AppView: React.FC = () => {
       }
       if (res?.deferCodexStart && res.codexMessageId) {
         const startedState = await callTool<RoundtableStatePayload>('rt_confirm_and_start_codex', {
+          ...scopeArgs(),
           roomId: res.state?.room?.id || room.id,
           messageId: res.codexMessageId,
           roundNumber: res.roundNumber,
@@ -550,7 +720,7 @@ export const AppView: React.FC = () => {
   };
 
   const handleCrosstalk = async () => {
-    if (!room || sending) return;
+    if (!room || sending || isCrossProject) return;
     setSending(true);
     setBannerError(null);
     setStickToBottom(true);
@@ -559,6 +729,7 @@ export const AppView: React.FC = () => {
 
     try {
       const res = await callTool<SendTurnResponse>('rt_crosstalk', {
+        ...scopeArgs(),
         roomId: room.id,
         focusPrompt: focus || undefined,
         canMessageAgy,
@@ -579,7 +750,7 @@ export const AppView: React.FC = () => {
   };
 
   const handleStartRelay = async () => {
-    if (!room || sending) return;
+    if (!room || sending || isCrossProject) return;
     setSending(true);
     setBannerError(null);
     setStickToBottom(true);
@@ -589,6 +760,7 @@ export const AppView: React.FC = () => {
 
     try {
       const res = await callTool<SendTurnResponse>('rt_start_relay', {
+        ...scopeArgs(),
         roomId: room.id,
         rounds,
         startWith: 'auto',
@@ -611,7 +783,7 @@ export const AppView: React.FC = () => {
   };
 
   const handleControlRelay = async (action: 'pause' | 'resume' | 'stop' | 'extend') => {
-    if (!room) return;
+    if (!room || isCrossProject) return;
     setBannerError(null);
     try {
       const res = await callTool<{
@@ -620,6 +792,7 @@ export const AppView: React.FC = () => {
         agyMessageId?: string;
         agySessionMode?: AgySessionMode;
       }>('rt_control_relay', {
+        ...scopeArgs(),
         roomId: room.id,
         action,
         extraRounds: action === 'extend' ? 1 : undefined,
@@ -642,6 +815,7 @@ export const AppView: React.FC = () => {
       if (!room) return;
       try {
         const res = await callTool<RoundtableStatePayload>('rt_stop_codex', {
+          ...scopeArgs(),
           roomId: room.id,
           messageId,
         });
@@ -650,7 +824,7 @@ export const AppView: React.FC = () => {
         setBannerError(err instanceof Error ? err.message : String(err));
       }
     },
-    [room, callTool, applyPayload],
+    [room, callTool, applyPayload, scopeArgs],
   );
 
   const handleRoomAction = useCallback(
@@ -664,6 +838,7 @@ export const AppView: React.FC = () => {
         const res = await callTool<{ state: RoundtableStatePayload; markdown?: string }>(
           'rt_manage_room',
           {
+            ...scopeArgs(),
             action,
             roomId: extra?.roomId ?? room?.id,
             title: extra?.title,
@@ -679,7 +854,7 @@ export const AppView: React.FC = () => {
         setBannerError(err instanceof Error ? err.message : String(err));
       }
     },
-    [room?.id, callTool, applyPayload],
+    [room?.id, callTool, applyPayload, scopeArgs],
   );
 
   const handleCopy = useCallback((text: string) => {
@@ -914,6 +1089,10 @@ export const AppView: React.FC = () => {
               <RoomPopover
                 rooms={roomsList}
                 activeRoomId={room.id}
+                scopeWorkspace={panelWorkspace}
+                includeAllProjects={includeAllProjects}
+                otherProjectsRoomCount={state?.otherProjectsRoomCount || 0}
+                onToggleAllProjects={canMessageAgy ? handleToggleAllProjects : undefined}
                 onSelect={(id) => handleRoomAction('select', { roomId: id })}
                 onCreate={() => handleRoomAction('create')}
                 onClose={() => setOpenPopover(null)}
@@ -1270,6 +1449,18 @@ export const AppView: React.FC = () => {
       )}
 
       {/* Status Banners */}
+      {isCrossProject && room && (
+        <div className="rt-banner is-warn">
+          <span>
+            当前正在浏览其他项目（<b>{folderLabel(room.projectPath || room.cwd)}</b>
+            ）的圆桌，已锁定发送与自动接力以防跨项目串话。
+          </span>
+          <button type="button" className="rt-banner-btn" onClick={handleReturnToProject}>
+            回到 {folderLabel(panelWorkspace) || '本项目'}
+          </button>
+        </div>
+      )}
+
       {!canMessageAgy && connected && (
         <div className="rt-banner is-info">
           <span>
@@ -1361,12 +1552,13 @@ export const AppView: React.FC = () => {
                 </p>
                 <div className="rt-starters">
                   {STARTER_PROMPTS.map((item) => (
-                    <button
-                      key={item.tag}
-                      type="button"
-                      className="rt-starter-card"
-                      onClick={() => handleSend(item.text)}
-                    >
+                      <button
+                        key={item.tag}
+                        type="button"
+                        className="rt-starter-card"
+                        disabled={isCrossProject}
+                        onClick={() => handleSend(item.text)}
+                      >
                       <span className="rt-starter-tag">{item.tag}</span>
                       <span className="rt-starter-text">{item.text}</span>
                     </button>
@@ -1562,6 +1754,7 @@ export const AppView: React.FC = () => {
                       {room.relay.inFlightMessageId
                         ? `${room.relay.nextSpeaker === 'codex' ? 'AGY' : 'Codex'} 发言中`
                         : `下一棒 ${room.relay.nextSpeaker === 'agy' ? 'AGY' : 'Codex'}`}
+                      {state?.relayOwnedByOtherClient && !isCrossProject ? ' · 由另一面板驱动' : ''}
                     </>
                   ) : room.relay.status === 'paused' ? (
                     <>
@@ -1574,7 +1767,19 @@ export const AppView: React.FC = () => {
                 </span>
               </div>
               <div className="rt-relay-actions">
-                {room.relay.status === 'running' && (
+                {room.relay.status === 'running' &&
+                  state?.relayOwnedByOtherClient &&
+                  !isCrossProject && (
+                    <button
+                      type="button"
+                      className="rt-btn-soft is-on"
+                      onClick={() => handleControlRelay('resume')}
+                      title="将自动轮流接力控制权切换到当前面板"
+                    >
+                      <PlayIcon size={10} /> 在此接管
+                    </button>
+                  )}
+                {room.relay.status === 'running' && !isCrossProject && (
                   <button
                     type="button"
                     className="rt-btn-soft"
@@ -1583,7 +1788,7 @@ export const AppView: React.FC = () => {
                     <PauseIcon size={10} /> 暂停
                   </button>
                 )}
-                {room.relay.status === 'paused' && (
+                {room.relay.status === 'paused' && !isCrossProject && (
                   <button
                     type="button"
                     className="rt-btn-soft is-on"
@@ -1592,23 +1797,26 @@ export const AppView: React.FC = () => {
                     <PlayIcon size={10} /> 继续
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="rt-btn-soft"
-                  onClick={() => handleControlRelay('extend')}
-                  title="追加 1 轮（+2 棒交替发言）"
-                >
-                  +1 轮
-                </button>
-                {(room.relay.status === 'running' || room.relay.status === 'paused') && (
+                {!isCrossProject && (
                   <button
                     type="button"
-                    className="rt-btn-soft is-danger-ghost"
-                    onClick={() => handleControlRelay('stop')}
+                    className="rt-btn-soft"
+                    onClick={() => handleControlRelay('extend')}
+                    title="追加 1 轮（+2 棒交替发言）"
                   >
-                    <StopSquareIcon size={10} /> 结束
+                    +1 轮
                   </button>
                 )}
+                {(room.relay.status === 'running' || room.relay.status === 'paused') &&
+                  !isCrossProject && (
+                    <button
+                      type="button"
+                      className="rt-btn-soft is-danger-ghost"
+                      onClick={() => handleControlRelay('stop')}
+                    >
+                      <StopSquareIcon size={10} /> 结束
+                    </button>
+                  )}
               </div>
             </div>
           </div>
@@ -1639,6 +1847,7 @@ export const AppView: React.FC = () => {
               ref={textareaRef}
               className="rt-textarea"
               rows={1}
+              disabled={isCrossProject}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onCompositionStart={() => setIsComposing(true)}
@@ -1655,15 +1864,17 @@ export const AppView: React.FC = () => {
                 }
               }}
               placeholder={
-                room?.relay?.status === 'running'
-                  ? '自动轮流进行中：随时输入并 Enter 插话接管…'
-                  : target === 'all'
-                    ? (room?.settings.autoRelayRounds || 0) > 0
-                      ? `抛出议题，Enter 后自动轮流讨论 ${room?.settings.autoRelayRounds} 轮…`
-                      : '抛出议题，Enter 发送给 AGY 与 Codex 并行独立作答…'
-                    : target === 'agy'
-                      ? '单独追问 AGY…'
-                      : '单独追问 Codex…'
+                isCrossProject
+                  ? '正在只读浏览其他项目的圆桌，请点击上方「回到本项目」后再发言…'
+                  : room?.relay?.status === 'running'
+                    ? '自动轮流进行中：随时输入并 Enter 插话接管…'
+                    : target === 'all'
+                      ? (room?.settings.autoRelayRounds || 0) > 0
+                        ? `抛出议题，Enter 后自动轮流讨论 ${room?.settings.autoRelayRounds} 轮…`
+                        : '抛出议题，Enter 发送给 AGY 与 Codex 并行独立作答…'
+                      : target === 'agy'
+                        ? '单独追问 AGY…'
+                        : '单独追问 Codex…'
               }
             />
 
@@ -1710,7 +1921,9 @@ export const AppView: React.FC = () => {
                 <button
                   type="button"
                   className="rt-tool-pill"
-                  disabled={!canCrosstalk || sending || room?.relay?.status === 'running'}
+                  disabled={
+                    isCrossProject || !canCrosstalk || sending || room?.relay?.status === 'running'
+                  }
                   onClick={handleCrosstalk}
                   title="让 AGY 与 Codex 并行互相点评彼此上一轮发言"
                 >
@@ -1722,6 +1935,7 @@ export const AppView: React.FC = () => {
                   type="button"
                   className="rt-tool-pill is-relay"
                   disabled={
+                    isCrossProject ||
                     !canMessageAgy ||
                     sending ||
                     room?.relay?.status === 'running' ||
@@ -1737,7 +1951,7 @@ export const AppView: React.FC = () => {
                 <button
                   type="button"
                   className="rt-send-btn"
-                  disabled={!input.trim() || sending || !room}
+                  disabled={isCrossProject || !input.trim() || sending || !room}
                   onClick={() => handleSend()}
                   title="发送 (Enter)"
                 >

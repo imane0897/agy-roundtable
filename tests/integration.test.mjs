@@ -586,7 +586,7 @@ test('Roundtable MCP server protocol, UI resource, hooks fallback, and live Code
       },
     });
 
-    // Step 1/4: User sends topic -> AGY speaks first
+    // Step 1/4: User sends topic -> AGY speaks first (owned by client-owner in ROOT)
     const rSend = await client.request('tools/call', {
       name: 'rt_user_send',
       arguments: {
@@ -594,11 +594,14 @@ test('Roundtable MCP server protocol, UI resource, hooks fallback, and live Code
         content: '快速确认：方案选 A 还是 B？每方只回复 10 个字以内。',
         target: 'all',
         canMessageAgy: true,
+        clientId: 'client-owner',
+        scopeWorkspace: ROOT,
       },
     });
     assert.ok(rSend.structuredContent.agyPrompt);
     assert.equal(rSend.structuredContent.state.room.relay.status, 'running');
     assert.equal(rSend.structuredContent.state.room.relay.totalSteps, 4);
+    assert.equal(rSend.structuredContent.state.room.relay.ownerClientId, 'client-owner');
     const step1AgyId = rSend.structuredContent.agyMessageId;
 
     // AGY posts Step 1 -> server MUST automatically hand baton to Codex for Step 2/4!
@@ -617,7 +620,7 @@ test('Roundtable MCP server protocol, UI resource, hooks fallback, and live Code
       await new Promise((r) => setTimeout(r, 1000));
       const poll = await client.request('tools/call', {
         name: 'rt_get_state',
-        arguments: { roomId: relayRoomId },
+        arguments: { roomId: relayRoomId, clientId: 'client-owner', scopeWorkspace: ROOT },
       });
       stateAfterStep2 = poll.structuredContent;
       if (stateAfterStep2.readyRelay && stateAfterStep2.readyRelay.nextSpeaker === 'agy') break;
@@ -626,13 +629,63 @@ test('Roundtable MCP server protocol, UI resource, hooks fallback, and live Code
     assert.equal(stateAfterStep2.readyRelay.nextSpeaker, 'agy');
     assert.equal(stateAfterStep2.readyRelay.completedSteps, 2);
 
-    // Advance to Step 3/4 (AGY) and verify idempotency guard against duplicate calls
+    // Cross-client & cross-project hijack guards MUST block other panels from stealing the baton!
+    const otherClientPoll = await client.request('tools/call', {
+      name: 'rt_get_state',
+      arguments: { roomId: relayRoomId, clientId: 'client-other-tab', scopeWorkspace: ROOT },
+    });
+    assert.equal(
+      otherClientPoll.structuredContent.readyRelay,
+      null,
+      'Non-owner panel must NOT receive readyRelay',
+    );
+    assert.equal(
+      otherClientPoll.structuredContent.relayOwnedByOtherClient,
+      true,
+      'Non-owner panel should be notified relayOwnedByOtherClient=true',
+    );
+
+    const hijackByClient = await client.request('tools/call', {
+      name: 'rt_advance_relay',
+      arguments: {
+        roomId: relayRoomId,
+        relayId: stateAfterStep2.readyRelay.relayId,
+        expectedCompletedSteps: 2,
+        clientId: 'client-other-tab',
+        scopeWorkspace: ROOT,
+      },
+    });
+    assert.equal(
+      hijackByClient.structuredContent.dispatched,
+      false,
+      'Non-owner client must be blocked from advancing relay',
+    );
+
+    const hijackByProject = await client.request('tools/call', {
+      name: 'rt_advance_relay',
+      arguments: {
+        roomId: relayRoomId,
+        relayId: stateAfterStep2.readyRelay.relayId,
+        expectedCompletedSteps: 2,
+        clientId: 'client-owner',
+        scopeWorkspace: wsMain,
+      },
+    });
+    assert.equal(
+      hijackByProject.structuredContent.dispatched,
+      false,
+      'Cross-project scopeWorkspace must be blocked from advancing relay',
+    );
+
+    // Advance to Step 3/4 (AGY) as true owner and verify idempotency guard against duplicate calls
     const adv1 = await client.request('tools/call', {
       name: 'rt_advance_relay',
       arguments: {
         roomId: relayRoomId,
         relayId: stateAfterStep2.readyRelay.relayId,
         expectedCompletedSteps: 2,
+        clientId: 'client-owner',
+        scopeWorkspace: ROOT,
       },
     });
     assert.equal(adv1.structuredContent.dispatched, true);
@@ -645,6 +698,8 @@ test('Roundtable MCP server protocol, UI resource, hooks fallback, and live Code
         roomId: relayRoomId,
         relayId: stateAfterStep2.readyRelay.relayId,
         expectedCompletedSteps: 2,
+        clientId: 'client-owner',
+        scopeWorkspace: ROOT,
       },
     });
     assert.equal(advDup.structuredContent.dispatched, false, 'Idempotency guard must block duplicate relay dispatch');
@@ -661,7 +716,7 @@ test('Roundtable MCP server protocol, UI resource, hooks fallback, and live Code
 
     const afterConsensus = await client.request('tools/call', {
       name: 'rt_get_state',
-      arguments: { roomId: relayRoomId },
+      arguments: { roomId: relayRoomId, clientId: 'client-owner', scopeWorkspace: ROOT },
     });
     assert.equal(afterConsensus.structuredContent.room.relay.status, 'done');
     assert.equal(afterConsensus.structuredContent.room.relay.completedSteps, 3);
@@ -670,9 +725,94 @@ test('Roundtable MCP server protocol, UI resource, hooks fallback, and live Code
     // Test pause & stop control cleanly
     const stopRes = await client.request('tools/call', {
       name: 'rt_control_relay',
-      arguments: { roomId: relayRoomId, action: 'stop' },
+      arguments: { roomId: relayRoomId, action: 'stop', clientId: 'client-owner', scopeWorkspace: ROOT },
     });
     assert.equal(stopRes.structuredContent.state.room.relay.status, 'stopped');
+
+    // 10. Strict per-project isolation, default headless mode for new rooms, and annotations-based switching
+    const wsProjA = fs.mkdtempSync(path.join(tmpDir, 'ws-proj-a-'));
+    const wsProjB = fs.mkdtempSync(path.join(tmpDir, 'ws-proj-b-'));
+
+    const openA = await client.request('tools/call', {
+      name: 'roundtable_open',
+      arguments: { workspacePath: wsProjA },
+    });
+    const roomA = openA.structuredContent.room;
+    assert.equal(roomA.projectPath, path.resolve(wsProjA));
+    assert.equal(roomA.settings.agySessionMode, 'headless');
+
+    // Switch Room A to 'main' mode -> new rooms in Project B MUST still default to 'headless'!
+    await client.request('tools/call', {
+      name: 'rt_update_settings',
+      arguments: { roomId: roomA.id, agySessionMode: 'main', scopeWorkspace: wsProjA },
+    });
+
+    const openB = await client.request('tools/call', {
+      name: 'roundtable_open',
+      arguments: { workspacePath: wsProjB },
+    });
+    const roomB = openB.structuredContent.room;
+    assert.notEqual(roomB.id, roomA.id, 'Opening in Project B must NEVER bleed Project A room');
+    assert.equal(roomB.projectPath, path.resolve(wsProjB));
+    assert.equal(
+      roomB.settings.agySessionMode,
+      'headless',
+      'New room in Project B must default to headless and NEVER inherit main mode from Project A',
+    );
+    assert.equal(
+      openB.structuredContent.rooms.every((r) => r.projectPath === wsProjB),
+      true,
+      'Rooms list must be strictly scoped to Project B by default',
+    );
+    assert.ok(
+      openB.structuredContent.otherProjectsRoomCount >= 1,
+      'otherProjectsRoomCount must report rooms hidden from other projects',
+    );
+
+    // Expanding includeAllProjects shows rooms from both projects
+    const expandedB = await client.request('tools/call', {
+      name: 'rt_get_state',
+      arguments: { roomId: roomB.id, scopeWorkspace: wsProjB, includeAllProjects: true },
+    });
+    assert.ok(
+      expandedB.structuredContent.rooms.some((r) => r.id === roomA.id) &&
+        expandedB.structuredContent.rooms.some((r) => r.id === roomB.id),
+      'includeAllProjects=true should expose rooms across projects',
+    );
+
+    // Switching back to Project A restores Room A cleanly
+    const backToA = await client.request('tools/call', {
+      name: 'roundtable_open',
+      arguments: { workspacePath: wsProjA },
+    });
+    assert.equal(backToA.structuredContent.room.id, roomA.id, 'Returning to Project A must restore Room A');
+
+    // Simulate switching windows in Antigravity Desktop (annotations/*.pbtxt updated while active-context.json is stale)
+    const dbPath = path.join(mockAppDataDir, 'conversation_summaries.db');
+    execFileSync('sqlite3', [
+      dbPath,
+      `CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT);
+       CREATE TABLE IF NOT EXISTS conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT);
+       INSERT OR REPLACE INTO conversation_summaries VALUES ('conv-proj-b', '["file://${wsProjB}"]');`,
+    ]);
+    const annDir = path.join(mockAppDataDir, 'annotations');
+    fs.mkdirSync(annDir, { recursive: true });
+    const futureSec = Math.floor(Date.now() / 1000) + 60;
+    fs.writeFileSync(
+      path.join(annDir, 'conv-proj-b.pbtxt'),
+      `last_user_view_time: { seconds: ${futureSec} nanos: 0 }\n`,
+      'utf8',
+    );
+
+    const openEmpty = await client.request('tools/call', {
+      name: 'roundtable_open',
+      arguments: {},
+    });
+    assert.equal(
+      openEmpty.structuredContent.room.id,
+      roomB.id,
+      'Empty roundtable_open({}) must snap immediately to the most recently viewed project via annotations',
+    );
   } finally {
     proc.kill('SIGTERM');
     fs.rmSync(tmpDir, { recursive: true, force: true });

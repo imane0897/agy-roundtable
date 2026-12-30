@@ -27,6 +27,11 @@ import type {
 import { resolveTargetAgyModel } from './agyModels.js';
 import { readMainConversationDigest } from './agyTranscript.js';
 import { CodexRunner } from './codexRunner.js';
+import {
+  extractContextFromExtra,
+  normalizeWorkspacePath,
+  sameWorkspacePath,
+} from './contextResolver.js';
 import { buildAgyPrompt, exportRoomMarkdown, type RelayPromptMeta } from './prompts.js';
 import { RoundtableStore } from './store.js';
 
@@ -69,10 +74,22 @@ function readUiHtml(): string {
 </html>`;
 }
 
-function makeState(roomId?: string, sinceRevision?: number) {
+interface StateQueryOpts {
+  sinceRevision?: number;
+  scopeWorkspace?: string;
+  includeAllProjects?: boolean;
+  clientId?: string;
+}
+
+function makeState(roomId?: string, opts?: StateQueryOpts | number) {
+  const normalized: StateQueryOpts =
+    typeof opts === 'number' ? { sinceRevision: opts } : opts || {};
   return store.buildStatePayload({
     roomId,
-    sinceRevision,
+    sinceRevision: normalized.sinceRevision,
+    scopeWorkspace: normalized.scopeWorkspace,
+    includeAllProjects: normalized.includeAllProjects,
+    clientId: normalized.clientId,
     runningCodexMessageIds: codexRunner.getRunningMessageIds(),
   });
 }
@@ -386,16 +403,20 @@ registerAppTool(
       },
     },
   },
-  async (args: z.infer<typeof openSchema>) => {
+  async (args: z.infer<typeof openSchema>, extra: unknown) => {
     const mcpRootCwd = await refreshMcpRootsIfSupported();
+    const fromExtra = extractContextFromExtra(extra);
     const room = store.ensureRoomForOpen({
       roomId: args?.roomId,
       title: args?.title,
-      workspacePath: args?.workspacePath,
-      conversationId: args?.conversationId,
+      workspacePath: args?.workspacePath || fromExtra.workspacePath,
+      conversationId: args?.conversationId || fromExtra.conversationId,
       mcpRootCwd,
     });
-    const fullState = makeState(room.id);
+    const scopeWorkspace = normalizeWorkspacePath(
+      args?.workspacePath || fromExtra.workspacePath || room.projectPath || room.cwd,
+    );
+    const fullState = makeState(room.id, { scopeWorkspace });
     // Keep trajectory-stored roundtable_open CallToolResult well under the 1 MiB host cap;
     // the UI immediately fetches full state via app-only rt_get_state on connect.
     let openState = fullState;
@@ -615,6 +636,9 @@ const APP_ONLY_META = {
 // 6. Poll / fetch latest state
 const getStateSchema = z.object({
   roomId: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
+  clientId: z.string().optional(),
   sinceRevision: z.number().int().optional(),
 });
 
@@ -626,13 +650,40 @@ registerAppTool(
     inputSchema: getStateSchema,
     _meta: APP_ONLY_META,
   },
-  async (args: z.infer<typeof getStateSchema>) => {
-    const room = store.getRoom(args?.roomId);
+  async (args: z.infer<typeof getStateSchema>, extra: unknown) => {
+    let targetRoomId = args?.roomId;
+    let scopeWorkspace = args?.scopeWorkspace;
+
+    // On a fresh mount / hard reload without an explicit roomId, resolve strictly to the active project!
+    if (!targetRoomId) {
+      if (scopeWorkspace) {
+        const opened = store.ensureRoomForOpen({ workspacePath: scopeWorkspace });
+        targetRoomId = opened.id;
+        scopeWorkspace = opened.projectPath || opened.cwd;
+      } else {
+        const mcpRootCwd = await refreshMcpRootsIfSupported();
+        const fromExtra = extractContextFromExtra(extra);
+        const opened = store.ensureRoomForOpen({
+          workspacePath: fromExtra.workspacePath,
+          conversationId: fromExtra.conversationId,
+          mcpRootCwd,
+        });
+        targetRoomId = opened.id;
+        scopeWorkspace = opened.projectPath || opened.cwd;
+      }
+    }
+
+    const room = store.getRoom(targetRoomId, scopeWorkspace);
     // Tail live headless AGY transcripts (activities, model, safety-net completion)
     store.syncOpenHeadlessAgyMessages(room.id);
     // Check if an agy_first followup or auto-relay became ready via hook/transcript
     maybeAutoTriggerCodexFollowup(room.id);
-    const state = makeState(room.id, args?.sinceRevision);
+    const state = makeState(room.id, {
+      sinceRevision: args?.sinceRevision,
+      scopeWorkspace,
+      includeAllProjects: args?.includeAllProjects,
+      clientId: args?.clientId,
+    });
     return {
       content: [{ type: 'text', text: state.unchanged ? 'unchanged' : `rev:${state.revision}` }],
       structuredContent: state as unknown as Record<string, unknown>,
@@ -646,6 +697,9 @@ const attachAgySessionSchema = z.object({
   messageId: z.string(),
   headlessConversationId: z.string().optional(),
   error: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
+  clientId: z.string().optional(),
 });
 
 registerAppTool(
@@ -663,7 +717,11 @@ registerAppTool(
       headlessConversationId: args.headlessConversationId,
       error: args.error,
     });
-    const state = makeState(room.id);
+    const state = makeState(room.id, {
+      scopeWorkspace: args.scopeWorkspace,
+      includeAllProjects: args.includeAllProjects,
+      clientId: args.clientId,
+    });
     return {
       content: [{ type: 'text', text: args.error ? 'agy_error_recorded' : 'agy_session_attached' }],
       structuredContent: state as unknown as Record<string, unknown>,
@@ -677,6 +735,9 @@ const userSendSchema = z.object({
   content: z.string().min(1),
   target: z.enum(['all', 'agy', 'codex']).optional(),
   canMessageAgy: z.boolean().optional(),
+  clientId: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
 });
 
 registerAppTool(
@@ -797,6 +858,8 @@ registerAppTool(
             currentRoundId: roundId,
             currentRoundNumber: roundNumber,
             waitForMessageIds: [agyMessageId, codexMessageId],
+            ownerClientId: args.clientId,
+            ownerConversationId: room.conversationId,
             stopOnConsensus: true,
             startedAt: now,
             updatedAt: now,
@@ -832,6 +895,8 @@ registerAppTool(
           currentRoundNumber: roundNumber,
           waitForMessageIds: [agyMessageId],
           inFlightMessageId: agyMessageId,
+          ownerClientId: args.clientId,
+          ownerConversationId: room.conversationId,
           stopOnConsensus: totalSteps >= 4,
           startedAt: now,
           updatedAt: now,
@@ -877,6 +942,8 @@ registerAppTool(
           currentRoundNumber: roundNumber,
           waitForMessageIds: [codexMessageId],
           inFlightMessageId: codexMessageId,
+          ownerClientId: args.clientId,
+          ownerConversationId: room.conversationId,
           stopOnConsensus: totalSteps >= 4,
           startedAt: now,
           updatedAt: now,
@@ -936,7 +1003,11 @@ registerAppTool(
     }
 
     const payload: SendTurnResponse = {
-      state: makeState(room.id),
+      state: makeState(room.id, {
+        scopeWorkspace: args.scopeWorkspace,
+        includeAllProjects: args.includeAllProjects,
+        clientId: args.clientId,
+      }),
       roundId,
       roundNumber,
       agyPrompt,
@@ -963,6 +1034,9 @@ const confirmStartCodexSchema = z.object({
   userPrompt: z.string(),
   mode: z.enum(['parallel', 'codex_only', 'crosstalk']).optional(),
   peerAgyMessageId: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
+  clientId: z.string().optional(),
 });
 
 registerAppTool(
@@ -998,7 +1072,11 @@ registerAppTool(
       }
     }
 
-    const state = makeState(args.roomId);
+    const state = makeState(args.roomId, {
+      scopeWorkspace: args.scopeWorkspace,
+      includeAllProjects: args.includeAllProjects,
+      clientId: args.clientId,
+    });
     return {
       content: [{ type: 'text', text: 'codex_started' }],
       structuredContent: state as unknown as Record<string, unknown>,
@@ -1009,6 +1087,9 @@ registerAppTool(
 // 8. Trigger sequential followup (used when codex_first completes and UI needs agyPrompt, or agy_first manual nudge)
 const triggerFollowupSchema = z.object({
   roomId: z.string().optional(),
+  clientId: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
 });
 
 registerAppTool(
@@ -1026,7 +1107,15 @@ registerAppTool(
     let agyMessageId: string | undefined;
     let agySessionMode: AgySessionMode | undefined;
 
-    if (pf && !pf.triggered) {
+    const isCrossProject = Boolean(
+      args?.scopeWorkspace &&
+        !sameWorkspacePath(room.projectPath || room.cwd, args.scopeWorkspace),
+    );
+    const ownerAllowed =
+      !isCrossProject &&
+      (!pf?.ownerClientId || (Boolean(args?.clientId) && args.clientId === pf.ownerClientId));
+
+    if (pf && !pf.triggered && ownerAllowed) {
       const sourceMsg = room.messages.find((m) => m.id === pf.sourceMessageId);
       if (sourceMsg && sourceMsg.status === 'done') {
         store.setPendingFollowup(room.id, { ...pf, triggered: true });
@@ -1056,7 +1145,11 @@ registerAppTool(
     }
 
     const payload = {
-      state: makeState(room.id),
+      state: makeState(room.id, {
+        scopeWorkspace: args?.scopeWorkspace,
+        includeAllProjects: args?.includeAllProjects,
+        clientId: args?.clientId,
+      }),
       agyPrompt,
       agyMessageId,
       agySessionMode,
@@ -1073,6 +1166,9 @@ const crosstalkSchema = z.object({
   roomId: z.string().optional(),
   focusPrompt: z.string().optional(),
   canMessageAgy: z.boolean().optional(),
+  clientId: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
 });
 
 registerAppTool(
@@ -1159,7 +1255,11 @@ registerAppTool(
     }
 
     const payload: SendTurnResponse = {
-      state: makeState(room.id),
+      state: makeState(room.id, {
+        scopeWorkspace: args?.scopeWorkspace,
+        includeAllProjects: args?.includeAllProjects,
+        clientId: args?.clientId,
+      }),
       roundId,
       roundNumber,
       agyPrompt,
@@ -1182,6 +1282,9 @@ const startRelaySchema = z.object({
   focusPrompt: z.string().optional(),
   stopOnConsensus: z.boolean().optional(),
   canMessageAgy: z.boolean().optional(),
+  clientId: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
 });
 
 registerAppTool(
@@ -1258,6 +1361,8 @@ registerAppTool(
       currentRoundNumber: roundNumber,
       waitForMessageIds: [],
       lastPeerMessageId: lastAi?.id,
+      ownerClientId: args?.clientId,
+      ownerConversationId: room.conversationId,
       stopOnConsensus: args?.stopOnConsensus !== false,
       startedAt: now,
       updatedAt: now,
@@ -1266,7 +1371,11 @@ registerAppTool(
 
     const dispatched = dispatchNextRelayStep(room.id);
     const payload: SendTurnResponse = {
-      state: makeState(room.id),
+      state: makeState(room.id, {
+        scopeWorkspace: args?.scopeWorkspace,
+        includeAllProjects: args?.includeAllProjects,
+        clientId: args?.clientId,
+      }),
       roundId,
       roundNumber,
       agyPrompt: dispatched.agyPrompt,
@@ -1287,6 +1396,9 @@ const advanceRelaySchema = z.object({
   roomId: z.string().optional(),
   relayId: z.string(),
   expectedCompletedSteps: z.number().int().min(0),
+  clientId: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
 });
 
 registerAppTool(
@@ -1299,12 +1411,35 @@ registerAppTool(
   },
   async (args: z.infer<typeof advanceRelaySchema>) => {
     const room = store.getRoom(args.roomId);
+    const isCrossProject = Boolean(
+      args.scopeWorkspace && !sameWorkspacePath(room.projectPath || room.cwd, args.scopeWorkspace),
+    );
+    // Strict client & project ownership guard: another open project/conversation panel must NEVER hijack this relay baton!
+    if (isCrossProject || (room.relay?.ownerClientId && args.clientId !== room.relay.ownerClientId)) {
+      const payload = {
+        state: makeState(room.id, {
+          scopeWorkspace: args.scopeWorkspace,
+          includeAllProjects: args.includeAllProjects,
+          clientId: args.clientId,
+        }),
+        dispatched: false,
+      };
+      return {
+        content: [{ type: 'text', text: isCrossProject ? 'noop:cross_project' : 'noop:not_owner' }],
+        structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    }
+
     const dispatched = dispatchNextRelayStep(room.id, {
       expectedRelayId: args.relayId,
       expectedCompletedSteps: args.expectedCompletedSteps,
     });
     const payload = {
-      state: makeState(room.id),
+      state: makeState(room.id, {
+        scopeWorkspace: args.scopeWorkspace,
+        includeAllProjects: args.includeAllProjects,
+        clientId: args.clientId,
+      }),
       dispatched: dispatched.dispatched,
       speaker: dispatched.speaker,
       agyPrompt: dispatched.agyPrompt,
@@ -1323,6 +1458,9 @@ const controlRelaySchema = z.object({
   roomId: z.string().optional(),
   action: z.enum(['pause', 'resume', 'stop', 'extend']),
   extraRounds: z.number().int().min(1).max(5).optional(),
+  clientId: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
 });
 
 registerAppTool(
@@ -1339,7 +1477,10 @@ registerAppTool(
     let agyMessageId: string | undefined;
     let agySessionMode: AgySessionMode | undefined;
 
-    if (room.relay) {
+    const isCrossProject = Boolean(
+      args.scopeWorkspace && !sameWorkspacePath(room.projectPath || room.cwd, args.scopeWorkspace),
+    );
+    if (room.relay && !isCrossProject) {
       if (args.action === 'pause') {
         store.updateRelay(room.id, (r) => {
           r.status = 'paused';
@@ -1363,6 +1504,7 @@ registerAppTool(
         store.updateRelay(room.id, (r) => {
           r.status = 'running';
           r.reason = undefined;
+          if (args.clientId) r.ownerClientId = args.clientId;
           // Clear any failed/cancelled message IDs so resume cleanly dispatches next speaker
           r.waitForMessageIds = r.waitForMessageIds.filter((id) => {
             const m = room.messages.find((msg) => msg.id === id);
@@ -1385,6 +1527,7 @@ registerAppTool(
           r.totalSteps = Math.min(20, r.totalSteps + addSteps);
           r.status = 'running';
           r.reason = undefined;
+          if (args.clientId) r.ownerClientId = args.clientId;
           r.waitForMessageIds = r.waitForMessageIds.filter((id) => {
             const m = room.messages.find((msg) => msg.id === id);
             return m && (m.status === 'pending' || m.status === 'streaming' || m.status === 'done');
@@ -1404,7 +1547,11 @@ registerAppTool(
     }
 
     const payload = {
-      state: makeState(room.id),
+      state: makeState(room.id, {
+        scopeWorkspace: args.scopeWorkspace,
+        includeAllProjects: args.includeAllProjects,
+        clientId: args.clientId,
+      }),
       agyPrompt,
       agyMessageId,
       agySessionMode,
@@ -1432,6 +1579,9 @@ const updateSettingsSchema = z.object({
   syncMainContext: z.boolean().optional(),
   cwd: z.string().optional(),
   title: z.string().optional(),
+  clientId: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
 });
 
 registerAppTool(
@@ -1444,7 +1594,7 @@ registerAppTool(
     _meta: APP_ONLY_META,
   },
   async (args: z.infer<typeof updateSettingsSchema>) => {
-    const room = store.updateSettings(args.roomId || store.getRoom().id, {
+    const room = store.updateSettings(args.roomId || store.getRoom(undefined, args.scopeWorkspace).id, {
       replyMode: args.replyMode as ReplyMode | undefined,
       viewMode: args.viewMode as ViewMode | undefined,
       codexModel: args.codexModel,
@@ -1459,7 +1609,11 @@ registerAppTool(
       cwd: args.cwd,
       title: args.title,
     });
-    const state = makeState(room.id);
+    const state = makeState(room.id, {
+      scopeWorkspace: args.cwd ? room.projectPath || room.cwd : args.scopeWorkspace,
+      includeAllProjects: args.includeAllProjects,
+      clientId: args.clientId,
+    });
     return {
       content: [{ type: 'text', text: 'settings_updated' }],
       structuredContent: state as unknown as Record<string, unknown>,
@@ -1471,6 +1625,9 @@ registerAppTool(
 const stopCodexSchema = z.object({
   roomId: z.string().optional(),
   messageId: z.string().optional(),
+  clientId: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
 });
 
 registerAppTool(
@@ -1482,14 +1639,18 @@ registerAppTool(
     _meta: APP_ONLY_META,
   },
   async (args: z.infer<typeof stopCodexSchema>) => {
-    const room = store.getRoom(args?.roomId);
+    const room = store.getRoom(args?.roomId, args?.scopeWorkspace);
     let stopped = 0;
     if (args?.messageId) {
       if (codexRunner.stop(args.messageId)) stopped = 1;
     } else {
       stopped = codexRunner.stopRoom(room.id);
     }
-    const state = makeState(room.id);
+    const state = makeState(room.id, {
+      scopeWorkspace: args?.scopeWorkspace,
+      includeAllProjects: args?.includeAllProjects,
+      clientId: args?.clientId,
+    });
     return {
       content: [{ type: 'text', text: `stopped:${stopped}` }],
       structuredContent: state as unknown as Record<string, unknown>,
@@ -1511,6 +1672,9 @@ const manageRoomSchema = z.object({
   roomId: z.string().optional(),
   title: z.string().optional(),
   cwd: z.string().optional(),
+  clientId: z.string().optional(),
+  scopeWorkspace: z.string().optional(),
+  includeAllProjects: z.boolean().optional(),
 });
 
 registerAppTool(
@@ -1522,12 +1686,16 @@ registerAppTool(
     _meta: APP_ONLY_META,
   },
   async (args: z.infer<typeof manageRoomSchema>) => {
-    let room = store.getRoom(args.roomId);
+    let room = store.getRoom(args.roomId, args.scopeWorkspace);
     let markdown: string | undefined;
 
     switch (args.action) {
       case 'create':
-        room = store.createRoom({ title: args.title, cwd: args.cwd });
+        room = store.createRoom({
+          title: args.title,
+          cwd: args.cwd,
+          scopeWorkspace: args.scopeWorkspace,
+        });
         break;
       case 'select':
         if (!args.roomId) throw new Error('roomId required for select');
@@ -1538,7 +1706,7 @@ registerAppTool(
         break;
       case 'delete':
         codexRunner.stopRoom(room.id);
-        room = store.deleteRoom(room.id);
+        room = store.deleteRoom(room.id, args.scopeWorkspace);
         break;
       case 'clear':
         codexRunner.stopRoom(room.id);
@@ -1553,7 +1721,11 @@ registerAppTool(
         break;
     }
 
-    const state = makeState(room.id);
+    const state = makeState(room.id, {
+      scopeWorkspace: args.scopeWorkspace,
+      includeAllProjects: args.includeAllProjects,
+      clientId: args.clientId,
+    });
     return {
       content: [{ type: 'text', text: markdown || `action:${args.action}` }],
       structuredContent: {

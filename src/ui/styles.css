@@ -744,6 +744,67 @@ textarea:focus-visible {
   text-overflow: ellipsis;
 }
 
+.rt-pop-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rt-pop-scope {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--rt-ink-2);
+  background: var(--rt-surface-soft);
+  border: 1px solid var(--rt-border-soft);
+  padding: 1px 6px;
+  border-radius: 99px;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rt-pop-room-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rt-pop-room-badge {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--rt-ink-3);
+  background: var(--rt-surface-soft);
+  border: 1px solid var(--rt-border-soft);
+  padding: 0 5px;
+  border-radius: 99px;
+  flex-shrink: 0;
+}
+
+.rt-pop-foot {
+  padding: 6px 8px;
+  border-top: 1px solid var(--rt-border-soft);
+  background: var(--rt-surface-soft);
+}
+
+.rt-pop-foot-btn {
+  width: 100%;
+  height: 26px;
+  border: 1px solid var(--rt-border-soft);
+  border-radius: 7px;
+  background: var(--rt-surface);
+  color: var(--rt-ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.rt-pop-foot-btn:hover {
+  color: var(--rt-ink);
+  border-color: var(--rt-border);
+}
+
 .rt-pop-check {
   color: var(--rt-host);
   flex-shrink: 0;
@@ -1385,6 +1446,24 @@ textarea:focus-visible {
 
 .rt-banner-close:hover {
   background: rgba(0, 0, 0, 0.08);
+}
+
+.rt-banner-btn {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--rt-warn-border);
+  background: var(--rt-surface);
+  color: var(--rt-ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rt-banner-btn:hover {
+  border-color: var(--rt-host);
+  color: var(--rt-host);
 }
 
 /* ==================== 5. Feed Canvas & Navigation ==================== */

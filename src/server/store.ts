@@ -17,6 +17,12 @@ import {
 import { getAgyModelsCatalog } from './agyModels.js';
 import { inspectHeadlessAgyTranscript, resolveTranscriptPath } from './agyTranscript.js';
 import { getCodexModelsCatalog, resolveCodexBinary } from './codexModels.js';
+import {
+  findMostRecentlyViewedConversation,
+  normalizeWorkspacePath,
+  resolveWorkspaceForConversationId,
+  sameWorkspacePath,
+} from './contextResolver.js';
 
 interface HookEvent {
   type: 'agy_started' | 'agy_headless_started' | 'agy_finished' | 'room_bind' | 'context_update';
@@ -176,19 +182,146 @@ export class RoundtableStore {
     index = 1,
   ): RoundtableRoom {
     const now = nowIso();
-    const resolvedCwd = this.defaultCwd(cwd);
+    const resolvedCwd = normalizeWorkspacePath(this.defaultCwd(cwd)) || this.defaultCwd(cwd);
+    const convModel =
+      (conversationId ? this.conversations[conversationId]?.modelName : undefined) ||
+      (this.activeContext && sameWorkspacePath(extractContextDir(this.activeContext), resolvedCwd)
+        ? this.activeContext.modelName
+        : undefined);
     return {
       id: makeId('room'),
       title: title?.trim() || makeAutoTitle(resolvedCwd, index),
       createdAt: now,
       updatedAt: now,
       conversationId,
+      projectPath: resolvedCwd,
       cwd: resolvedCwd,
-      agyModel: this.activeContext?.modelName,
+      agyModel: convModel,
       roundCounter: 0,
       settings: { ...DEFAULT_SETTINGS },
       messages: [],
       pendingFollowup: null,
+    };
+  }
+
+  private roomProject(room: RoundtableRoom): string | undefined {
+    return normalizeWorkspacePath(room.projectPath || room.cwd);
+  }
+
+  private setActiveRoomForProject(room: RoundtableRoom): void {
+    this.store.activeRoomId = room.id;
+    const proj = this.roomProject(room);
+    if (proj) {
+      if (!this.store.activeRoomByProject) {
+        this.store.activeRoomByProject = {};
+      }
+      this.store.activeRoomByProject[proj] = room.id;
+    }
+  }
+
+  /**
+   * Resolves the active foreground project workspace & conversation with strict priority:
+   * 1. Explicit workspacePath arg / MCP extra._meta workspace
+   * 2. Explicit conversationId arg / MCP extra._meta conversation -> its exact workspace
+   * 3. MCP client roots (`listRoots()`)
+   * 4. Freshest between Antigravity's live `annotations/*.pbtxt` `last_user_view_time`
+   *    and hook-recorded `active-context.json` (so switching project windows snaps immediately!)
+   *
+   * Critically: if a workspace is determined by (1)-(3), a conversationId from another
+   * project is NEVER leaked into it.
+   */
+  resolveForegroundTarget(opts?: {
+    workspacePath?: string;
+    conversationId?: string;
+    mcpRootCwd?: string;
+  }): { workspacePath?: string; conversationId?: string } {
+    const explicitConvId = opts?.conversationId?.trim() || undefined;
+    const explicitWs = isExistingDir(opts?.workspacePath)
+      ? normalizeWorkspacePath(opts?.workspacePath)
+      : undefined;
+    const rootWs = isExistingDir(opts?.mcpRootCwd)
+      ? normalizeWorkspacePath(opts?.mcpRootCwd)
+      : this.mcpRoots.length > 0 && isExistingDir(this.mcpRoots[0])
+        ? normalizeWorkspacePath(this.mcpRoots[0])
+        : undefined;
+
+    const convWsLookup = new Map<string, string>();
+    for (const [cid, c] of Object.entries(this.conversations)) {
+      const dir = extractContextDir(c);
+      if (dir) convWsLookup.set(cid, normalizeWorkspacePath(dir) || dir);
+    }
+
+    const resolveConvWs = (cid?: string): string | undefined => {
+      if (!cid) return undefined;
+      const fromMap = convWsLookup.get(cid);
+      if (fromMap && isExistingDir(fromMap)) return fromMap;
+      const fromDb = resolveWorkspaceForConversationId(cid);
+      if (fromDb && isExistingDir(fromDb)) return fromDb;
+      return undefined;
+    };
+
+    const findLatestConvForWs = (ws: string): string | undefined => {
+      const viewedForWs = findMostRecentlyViewedConversation({
+        preferredWorkspacePath: ws,
+        workspaceByConvId: convWsLookup,
+      });
+      if (viewedForWs && sameWorkspacePath(viewedForWs.workspacePath, ws)) {
+        return viewedForWs.conversationId;
+      }
+      const matching = Object.entries(this.conversations)
+        .filter(([, c]) => sameWorkspacePath(extractContextDir(c), ws))
+        .sort((a, b) => (b[1].updatedAt || '').localeCompare(a[1].updatedAt || ''));
+      return matching[0]?.[0];
+    };
+
+    // Priority 1: Explicit workspace path
+    if (explicitWs) {
+      let convId = explicitConvId;
+      if (convId) {
+        const cWs = resolveConvWs(convId);
+        if (cWs && !sameWorkspacePath(cWs, explicitWs)) {
+          convId = undefined;
+        }
+      }
+      if (!convId) convId = findLatestConvForWs(explicitWs);
+      return { workspacePath: explicitWs, conversationId: convId };
+    }
+
+    // Priority 2: Explicit conversationId
+    if (explicitConvId) {
+      const cWs = resolveConvWs(explicitConvId) || rootWs;
+      return { workspacePath: cWs, conversationId: explicitConvId };
+    }
+
+    // Priority 3: Compare live viewed conversation (annotations/*.pbtxt) vs active-context.json
+    // (Pass MCP root only as a short tie-breaker; shared MCP servers may retain stale roots across windows.)
+    const ctxDir = normalizeWorkspacePath(extractContextDir(this.activeContext));
+    const ctxMs = this.activeContext?.updatedAt ? Date.parse(this.activeContext.updatedAt) : 0;
+    const viewed = findMostRecentlyViewedConversation({
+      preferredWorkspacePath: rootWs,
+      workspaceByConvId: convWsLookup,
+    });
+    const viewedWs =
+      viewed?.workspacePath && isExistingDir(viewed.workspacePath)
+        ? normalizeWorkspacePath(viewed.workspacePath)
+        : undefined;
+
+    if (viewed && viewedWs && (!ctxDir || viewed.lastUserViewMs >= ctxMs - 1_500)) {
+      return { workspacePath: viewedWs, conversationId: viewed.conversationId };
+    }
+
+    if (ctxDir) {
+      return { workspacePath: ctxDir, conversationId: this.activeContext?.conversationId };
+    }
+
+    // Priority 4: MCP client root fallback
+    if (rootWs) {
+      return { workspacePath: rootWs, conversationId: findLatestConvForWs(rootWs) };
+    }
+
+    return {
+      workspacePath: normalizeWorkspacePath(this.defaultCwd()),
+      conversationId: this.activeContext?.conversationId,
     };
   }
 
@@ -200,11 +333,24 @@ export class RoundtableStore {
           if (!parsed.activeRoomId || !parsed.rooms[parsed.activeRoomId]) {
             parsed.activeRoomId = Object.keys(parsed.rooms)[0];
           }
-          for (const room of Object.values(parsed.rooms)) {
+          if (!parsed.activeRoomByProject || typeof parsed.activeRoomByProject !== 'object') {
+            parsed.activeRoomByProject = {};
+          }
+          const sortedRooms = Object.values(parsed.rooms).sort((a, b) =>
+            (b.updatedAt || '').localeCompare(a.updatedAt || ''),
+          );
+          for (const room of sortedRooms) {
             room.settings = normalizeSettings(room.settings);
+            if (!room.projectPath && room.cwd) {
+              room.projectPath = normalizeWorkspacePath(room.cwd) || room.cwd;
+            }
             if (!Array.isArray(room.messages)) room.messages = [];
             if (typeof room.roundCounter !== 'number') {
               room.roundCounter = room.messages.reduce((max, m) => Math.max(max, m.roundNumber || 0), 0);
+            }
+            const proj = normalizeWorkspacePath(room.projectPath || room.cwd);
+            if (proj && !parsed.activeRoomByProject[proj]) {
+              parsed.activeRoomByProject[proj] = room.id;
             }
           }
           return parsed;
@@ -216,10 +362,12 @@ export class RoundtableStore {
 
     const cwd = this.defaultCwd();
     const room = this.createInitialRoom(undefined, cwd, this.activeContext?.conversationId, 1);
+    const proj = normalizeWorkspacePath(room.projectPath || room.cwd);
     const fresh: RoundtableStoreFile = {
       version: 1,
       revision: 1,
       activeRoomId: room.id,
+      activeRoomByProject: proj ? { [proj]: room.id } : {},
       rooms: { [room.id]: room },
     };
     this.saveStateFile(fresh);
@@ -314,23 +462,30 @@ export class RoundtableStore {
   }
 
   /**
-   * Keeps a room's cwd & model synced with its owning main conversation when followWorkspace is enabled.
+   * Keeps a room's cwd & model synced with its owning conversation WITHIN THE SAME PROJECT.
+   * Never lets another project's foreground activity overwrite this room's workspace or conversationId.
    */
   private syncRoomWithConversation(room: RoundtableRoom, preferredCwd?: string): boolean {
     room.settings = normalizeSettings(room.settings);
     let changed = false;
 
-    const activeConvId = this.activeContext?.conversationId;
-    const activeDir = extractContextDir(this.activeContext);
+    const roomProj = this.roomProject(room);
+    if (roomProj && !room.projectPath) {
+      room.projectPath = roomProj;
+      changed = true;
+    }
 
-    // If the room is still completely empty, NOT explicitly bound yet, and followWorkspace is enabled,
-    // rebind it to the current foreground conversation!
+    const activeConvId = this.activeContext?.conversationId;
+    const activeDir = normalizeWorkspacePath(extractContextDir(this.activeContext));
+
+    // Only rebind an empty unbound room if activeContext belongs to THIS SAME project!
     if (
       room.settings.followWorkspace &&
       room.messages.length === 0 &&
       !room.boundToConversation &&
       activeConvId &&
-      room.conversationId !== activeConvId
+      room.conversationId !== activeConvId &&
+      (!roomProj || (activeDir && sameWorkspacePath(activeDir, roomProj)))
     ) {
       room.conversationId = activeConvId;
       changed = true;
@@ -339,21 +494,29 @@ export class RoundtableStore {
     const convCtx = room.conversationId
       ? this.conversations[room.conversationId] ||
         (this.activeContext?.conversationId === room.conversationId ? this.activeContext : undefined)
-      : this.activeContext;
+      : activeDir && sameWorkspacePath(activeDir, roomProj)
+        ? this.activeContext
+        : undefined;
     if (convCtx?.modelName && room.agyModel !== convCtx.modelName) {
       room.agyModel = convCtx.modelName;
       changed = true;
     }
 
     if (room.settings.followWorkspace) {
-      const targetCwd =
-        (isExistingDir(preferredCwd) ? preferredCwd : undefined) ||
-        (room.conversationId ? extractContextDir(this.conversations[room.conversationId]) : undefined) ||
-        (this.mcpRoots.length > 0 && isExistingDir(this.mcpRoots[0]) ? this.mcpRoots[0] : undefined) ||
-        activeDir;
+      const candidateFromPreferred = isExistingDir(preferredCwd)
+        ? normalizeWorkspacePath(preferredCwd)
+        : undefined;
+      const candidateFromOwnConv = room.conversationId
+        ? normalizeWorkspacePath(extractContextDir(this.conversations[room.conversationId]))
+        : undefined;
+      const candidateFromActive =
+        !roomProj || (activeDir && sameWorkspacePath(activeDir, roomProj)) ? activeDir : undefined;
+
+      const targetCwd = candidateFromPreferred || candidateFromOwnConv || candidateFromActive;
 
       if (targetCwd && room.cwd !== targetCwd) {
         room.cwd = targetCwd;
+        room.projectPath = targetCwd;
         room.codexSessionId = undefined;
         if (room.messages.length === 0 && isAutoTitle(room.title)) {
           room.title = makeAutoTitle(targetCwd);
@@ -412,10 +575,16 @@ export class RoundtableStore {
       }
     }
 
-    // Keep the active room synced with its owning conversation workspace
-    const active = this.store.rooms[this.store.activeRoomId];
-    if (active && this.syncRoomWithConversation(active)) {
-      changed = true;
+    // Only sync a room whose project matches activeContext's project (never cross-project!)
+    const activeCtxDir = normalizeWorkspacePath(extractContextDir(this.activeContext));
+    if (activeCtxDir) {
+      const projRoomId = this.store.activeRoomByProject?.[activeCtxDir];
+      const projRoom = projRoomId ? this.store.rooms[projRoomId] : undefined;
+      if (projRoom && sameWorkspacePath(this.roomProject(projRoom), activeCtxDir)) {
+        if (this.syncRoomWithConversation(projRoom)) {
+          changed = true;
+        }
+      }
     }
 
     if (changed) {
@@ -438,6 +607,22 @@ export class RoundtableStore {
       if (withPending) return withPending;
       const bound = rooms.find((r) => r.conversationId === event.conversationId);
       if (bound) return bound;
+    }
+    const eventDir =
+      (Array.isArray(event.workspacePaths) && event.workspacePaths.find((p) => isExistingDir(p))) ||
+      (isExistingDir(event.cwd) ? event.cwd : undefined);
+    if (eventDir) {
+      const sameProjPending = rooms.find(
+        (r) =>
+          sameWorkspacePath(this.roomProject(r), eventDir) &&
+          r.messages.some((m) => m.speaker === 'agy' && (m.status === 'pending' || m.status === 'streaming')),
+      );
+      if (sameProjPending) return sameProjPending;
+      const sameProjActiveId = this.store.activeRoomByProject?.[normalizeWorkspacePath(eventDir) || eventDir];
+      if (sameProjActiveId && this.store.rooms[sameProjActiveId]) {
+        return this.store.rooms[sameProjActiveId];
+      }
+      return undefined;
     }
     const active = this.store.rooms[this.store.activeRoomId];
     if (
@@ -473,11 +658,14 @@ export class RoundtableStore {
         changed = true;
       }
       if (room.settings.followWorkspace !== false && eventDir && room.cwd !== eventDir) {
-        room.cwd = eventDir;
+        const normEventDir = normalizeWorkspacePath(eventDir) || eventDir;
+        room.cwd = normEventDir;
+        room.projectPath = normEventDir;
         room.codexSessionId = undefined;
         if (isAutoTitle(room.title)) {
-          room.title = makeAutoTitle(eventDir);
+          room.title = makeAutoTitle(normEventDir);
         }
+        this.setActiveRoomForProject(room);
         changed = true;
       }
       if (changed) room.updatedAt = now;
@@ -495,13 +683,16 @@ export class RoundtableStore {
       // WITHOUT overwriting room.conversationId (which stays bound to the user's main chat).
       if (room.settings.followWorkspace !== false && !room.boundToConversation && eventDir) {
         room.boundToConversation = true;
-        if (room.cwd !== eventDir) {
-          room.cwd = eventDir;
+        const normEventDir = normalizeWorkspacePath(eventDir) || eventDir;
+        if (room.cwd !== normEventDir) {
+          room.cwd = normEventDir;
+          room.projectPath = normEventDir;
           room.codexSessionId = undefined;
           if (isAutoTitle(room.title)) {
-            room.title = makeAutoTitle(eventDir);
+            room.title = makeAutoTitle(normEventDir);
           }
         }
+        this.setActiveRoomForProject(room);
         changed = true;
       }
       const targetMsg =
@@ -616,19 +807,33 @@ export class RoundtableStore {
     return changed;
   }
 
-  getRoom(roomId?: string): RoundtableRoom {
+  getRoom(roomId?: string, scopeWorkspace?: string): RoundtableRoom {
     this.drainHookInbox();
     let room: RoundtableRoom | undefined;
     if (roomId && this.store.rooms[roomId]) {
       room = this.store.rooms[roomId];
-    } else {
+    } else if (scopeWorkspace) {
+      const normScope = normalizeWorkspacePath(scopeWorkspace);
+      if (normScope) {
+        const projRoomId = this.store.activeRoomByProject?.[normScope];
+        if (projRoomId && this.store.rooms[projRoomId] && sameWorkspacePath(this.roomProject(this.store.rooms[projRoomId]), normScope)) {
+          room = this.store.rooms[projRoomId];
+        } else {
+          room = Object.values(this.store.rooms)
+            .filter((r) => sameWorkspacePath(this.roomProject(r), normScope))
+            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+        }
+      }
+    }
+    if (!room) {
       room = this.store.rooms[this.store.activeRoomId] || Object.values(this.store.rooms)[0];
       if (room) this.store.activeRoomId = room.id;
     }
     if (!room) {
-      room = this.createInitialRoom(undefined, undefined, this.activeContext?.conversationId, 1);
+      const cwd = scopeWorkspace || this.defaultCwd();
+      room = this.createInitialRoom(undefined, cwd, undefined, 1);
       this.store.rooms[room.id] = room;
-      this.store.activeRoomId = room.id;
+      this.setActiveRoomForProject(room);
       this.bumpRevisionAndSave();
       return room;
     }
@@ -646,120 +851,137 @@ export class RoundtableStore {
     mcpRootCwd?: string;
   }): RoundtableRoom {
     this.drainHookInbox();
-    const ctx = this.activeContext;
     const explicitConvId = opts?.conversationId?.trim() || undefined;
-    const explicitWs = isExistingDir(opts?.workspacePath) ? opts?.workspacePath : undefined;
-    const preferredCwd =
-      explicitWs || (isExistingDir(opts?.mcpRootCwd) ? opts?.mcpRootCwd : undefined);
+    const explicitWs = isExistingDir(opts?.workspacePath)
+      ? normalizeWorkspacePath(opts?.workspacePath)
+      : undefined;
     const hasExplicitBind = Boolean(explicitConvId || explicitWs);
 
+    // 0. Caller asked for a specific roomId
     if (opts?.roomId && this.store.rooms[opts.roomId]) {
-      this.store.activeRoomId = opts.roomId;
       const room = this.store.rooms[opts.roomId];
       if (explicitConvId) room.conversationId = explicitConvId;
       if (hasExplicitBind) room.boundToConversation = true;
-      if (preferredCwd && room.cwd !== preferredCwd) {
-        room.cwd = preferredCwd;
+      if (explicitWs && !sameWorkspacePath(room.cwd, explicitWs)) {
+        room.cwd = explicitWs;
+        room.projectPath = explicitWs;
         room.codexSessionId = undefined;
       }
-      this.syncRoomWithConversation(room, preferredCwd);
+      this.syncRoomWithConversation(room, explicitWs);
+      this.setActiveRoomForProject(room);
       this.bumpRevisionAndSave();
       return room;
     }
 
-    const targetConvId = explicitConvId || ctx?.conversationId;
-    const targetCwd = this.resolveConversationWorkspace(targetConvId, preferredCwd) || this.defaultCwd();
+    // Resolve strict target project & conversation (never leaking another project's active room!)
+    const resolved = this.resolveForegroundTarget({
+      workspacePath: explicitWs,
+      conversationId: explicitConvId,
+      mcpRootCwd: opts?.mcpRootCwd,
+    });
+    const targetCwd =
+      resolved.workspacePath || normalizeWorkspacePath(this.defaultCwd()) || this.defaultCwd();
+    const targetConvId = resolved.conversationId;
 
-    // 1. If a room is already linked to the target main conversation, open & sync it
+    const projectRooms = Object.values(this.store.rooms)
+      .filter((r) => sameWorkspacePath(this.roomProject(r), targetCwd))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+    // 1. Room inside targetCwd already linked to targetConvId
     if (targetConvId) {
-      const linked = Object.values(this.store.rooms).find((r) => r.conversationId === targetConvId);
+      const linked = projectRooms.find((r) => r.conversationId === targetConvId);
       if (linked) {
-        this.store.activeRoomId = linked.id;
         if (hasExplicitBind) linked.boundToConversation = true;
-        this.syncRoomWithConversation(linked, preferredCwd);
+        this.syncRoomWithConversation(linked, targetCwd);
         if (opts?.title && linked.messages.length === 0) {
           linked.title = opts.title.trim();
         }
+        this.setActiveRoomForProject(linked);
         this.bumpRevisionAndSave();
         return linked;
       }
     }
 
-    const active = this.getRoom();
+    // 2. Last active room remembered for THIS project (if compatible with targetConvId or unbound/empty)
+    const rememberedId = this.store.activeRoomByProject?.[targetCwd];
+    const remembered =
+      rememberedId && this.store.rooms[rememberedId] && sameWorkspacePath(this.roomProject(this.store.rooms[rememberedId]), targetCwd)
+        ? this.store.rooms[rememberedId]
+        : projectRooms[0];
 
-    // 2. If active room is empty, rebind it cleanly to this conversation & workspace
-    if (active.messages.length === 0) {
-      if (targetConvId) active.conversationId = targetConvId;
-      if (hasExplicitBind) active.boundToConversation = true;
-      if (active.settings.followWorkspace !== false && active.cwd !== targetCwd) {
-        active.cwd = targetCwd;
-        active.codexSessionId = undefined;
+    if (remembered) {
+      if (remembered.messages.length === 0) {
+        if (targetConvId) remembered.conversationId = targetConvId;
+        if (hasExplicitBind) remembered.boundToConversation = true;
+        if (opts?.title?.trim()) {
+          remembered.title = opts.title.trim();
+        } else if (isAutoTitle(remembered.title)) {
+          remembered.title = makeAutoTitle(targetCwd);
+        }
+        this.syncRoomWithConversation(remembered, targetCwd);
+        this.setActiveRoomForProject(remembered);
+        this.bumpRevisionAndSave();
+        return remembered;
       }
-      if (opts?.title?.trim()) {
-        active.title = opts.title.trim();
-      } else if (isAutoTitle(active.title)) {
-        active.title = makeAutoTitle(active.cwd);
+
+      // Reuse this project's room unless caller explicitly bound a DIFFERENT conversation with messages
+      if (!explicitConvId || !remembered.conversationId || remembered.conversationId === explicitConvId) {
+        if (targetConvId && !remembered.conversationId) {
+          remembered.conversationId = targetConvId;
+        }
+        if (hasExplicitBind) remembered.boundToConversation = true;
+        this.syncRoomWithConversation(remembered, targetCwd);
+        this.setActiveRoomForProject(remembered);
+        this.bumpRevisionAndSave();
+        return remembered;
       }
-      if (ctx?.modelName) active.agyModel = ctx.modelName;
-      active.updatedAt = nowIso();
-      this.bumpRevisionAndSave();
-      return active;
     }
 
-    // 3. Active room belongs to a different conversation (or different workspace) with messages:
-    //    auto-create a dedicated room bound to this conversation so workspaces never clash!
-    if (
-      (targetConvId && active.conversationId && active.conversationId !== targetConvId) ||
-      (preferredCwd && active.cwd !== preferredCwd)
-    ) {
-      const count = Object.keys(this.store.rooms).length + 1;
-      const fresh = this.createInitialRoom(
-        opts?.title?.trim() || makeAutoTitle(targetCwd, count),
-        targetCwd,
-        targetConvId,
-        count,
-      );
-      if (hasExplicitBind) fresh.boundToConversation = true;
-      fresh.settings = { ...normalizeSettings(active.settings), followWorkspace: true };
-      this.store.rooms[fresh.id] = fresh;
-      this.store.activeRoomId = fresh.id;
-      this.bumpRevisionAndSave();
-      return fresh;
-    }
-
-    // 4. Same conversation or unbound room
-    if (targetConvId && !active.conversationId) {
-      active.conversationId = targetConvId;
-    }
-    if (hasExplicitBind) active.boundToConversation = true;
-    this.syncRoomWithConversation(active, preferredCwd);
-    this.bumpRevisionAndSave();
-    return active;
-  }
-
-  createRoom(opts?: { title?: string; cwd?: string }): RoundtableRoom {
-    this.drainHookInbox();
-    const count = Object.keys(this.store.rooms).length + 1;
-    const current = this.getRoom();
-    const explicitCwd = opts?.cwd?.trim();
-    const resolvedCwd =
-      explicitCwd ||
-      this.resolveConversationWorkspace(this.activeContext?.conversationId) ||
-      current.cwd ||
-      this.defaultCwd();
-
-    const room = this.createInitialRoom(
-      opts?.title?.trim() || makeAutoTitle(resolvedCwd, count),
-      resolvedCwd,
-      this.activeContext?.conversationId,
+    // 3. No compatible room exists in targetCwd -> create a clean project-scoped room (always defaults to headless AGY!)
+    const count = projectRooms.length + 1;
+    const fresh = this.createInitialRoom(
+      opts?.title?.trim() || makeAutoTitle(targetCwd, count),
+      targetCwd,
+      targetConvId,
       count,
     );
+    if (hasExplicitBind) fresh.boundToConversation = true;
+    fresh.settings = { ...DEFAULT_SETTINGS, followWorkspace: true };
+    this.store.rooms[fresh.id] = fresh;
+    this.setActiveRoomForProject(fresh);
+    this.bumpRevisionAndSave();
+    return fresh;
+  }
+
+  createRoom(opts?: { title?: string; cwd?: string; scopeWorkspace?: string }): RoundtableRoom {
+    this.drainHookInbox();
+    const explicitCwd = opts?.cwd?.trim() ? normalizeWorkspacePath(opts.cwd.trim()) : undefined;
+    const scopedWs = opts?.scopeWorkspace ? normalizeWorkspacePath(opts.scopeWorkspace) : undefined;
+    const fg = this.resolveForegroundTarget({ workspacePath: explicitCwd || scopedWs });
+    const resolvedCwd =
+      explicitCwd ||
+      scopedWs ||
+      fg.workspacePath ||
+      normalizeWorkspacePath(this.defaultCwd()) ||
+      this.defaultCwd();
+
+    const projectRoomsCount = Object.values(this.store.rooms).filter((r) =>
+      sameWorkspacePath(this.roomProject(r), resolvedCwd),
+    ).length;
+
+    const room = this.createInitialRoom(
+      opts?.title?.trim() || makeAutoTitle(resolvedCwd, projectRoomsCount + 1),
+      resolvedCwd,
+      fg.conversationId,
+      projectRoomsCount + 1,
+    );
+    // Always initialize new rooms with clean defaults (headless AGY) instead of inheriting 'main' from another room
     room.settings = {
-      ...normalizeSettings(current.settings),
+      ...DEFAULT_SETTINGS,
       followWorkspace: explicitCwd ? false : true,
     };
     this.store.rooms[room.id] = room;
-    this.store.activeRoomId = room.id;
+    this.setActiveRoomForProject(room);
     this.bumpRevisionAndSave();
     return room;
   }
@@ -769,9 +991,9 @@ export class RoundtableStore {
     if (!this.store.rooms[roomId]) {
       throw new Error(`Room not found: ${roomId}`);
     }
-    this.store.activeRoomId = roomId;
     const room = this.store.rooms[roomId];
     this.syncRoomWithConversation(room);
+    this.setActiveRoomForProject(room);
     this.bumpRevisionAndSave();
     return room;
   }
@@ -784,22 +1006,47 @@ export class RoundtableStore {
     return room;
   }
 
-  deleteRoom(roomId: string): RoundtableRoom {
+  deleteRoom(roomId: string, scopeWorkspace?: string): RoundtableRoom {
     this.drainHookInbox();
+    const deleted = this.store.rooms[roomId];
+    const deletedProj = deleted ? this.roomProject(deleted) : normalizeWorkspacePath(scopeWorkspace);
     delete this.store.rooms[roomId];
-    const remaining = Object.values(this.store.rooms).sort((a, b) =>
-      b.updatedAt.localeCompare(a.updatedAt),
-    );
-    if (remaining.length === 0) {
-      const cwd = this.resolveConversationWorkspace(this.activeContext?.conversationId) || this.defaultCwd();
-      const fresh = this.createInitialRoom(undefined, cwd, this.activeContext?.conversationId, 1);
-      this.store.rooms[fresh.id] = fresh;
-      this.store.activeRoomId = fresh.id;
-    } else if (this.store.activeRoomId === roomId || !this.store.rooms[this.store.activeRoomId]) {
-      this.store.activeRoomId = remaining[0].id;
+
+    if (deletedProj && this.store.activeRoomByProject?.[deletedProj] === roomId) {
+      delete this.store.activeRoomByProject[deletedProj];
     }
+
+    const normScope = normalizeWorkspacePath(scopeWorkspace) || deletedProj;
+    const sameProjectRemaining = normScope
+      ? Object.values(this.store.rooms)
+          .filter((r) => sameWorkspacePath(this.roomProject(r), normScope))
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      : [];
+
+    let nextRoom: RoundtableRoom;
+    if (sameProjectRemaining.length > 0) {
+      nextRoom = sameProjectRemaining[0];
+    } else if (normScope) {
+      // Recreate a fresh room strictly inside this project rather than jumping to another project!
+      const fg = this.resolveForegroundTarget({ workspacePath: normScope });
+      nextRoom = this.createInitialRoom(undefined, normScope, fg.conversationId, 1);
+      this.store.rooms[nextRoom.id] = nextRoom;
+    } else {
+      const remaining = Object.values(this.store.rooms).sort((a, b) =>
+        b.updatedAt.localeCompare(a.updatedAt),
+      );
+      if (remaining.length > 0) {
+        nextRoom = remaining[0];
+      } else {
+        const fg = this.resolveForegroundTarget();
+        nextRoom = this.createInitialRoom(undefined, fg.workspacePath, fg.conversationId, 1);
+        this.store.rooms[nextRoom.id] = nextRoom;
+      }
+    }
+
+    this.setActiveRoomForProject(nextRoom);
     this.bumpRevisionAndSave();
-    return this.store.rooms[this.store.activeRoomId];
+    return nextRoom;
   }
 
   resetCodexSession(roomId: string): RoundtableRoom {
@@ -853,26 +1100,33 @@ export class RoundtableStore {
       }
       if (room.cwd !== resolved) {
         room.cwd = resolved;
+        room.projectPath = resolved;
         room.codexSessionId = undefined;
+        this.setActiveRoomForProject(room);
       }
       // Explicitly editing cwd switches to manual pin unless caller explicitly asked to followWorkspace
       if (definedSettings.followWorkspace === undefined) {
         room.settings.followWorkspace = false;
       }
     } else if (definedSettings.followWorkspace === true) {
-      // Immediately snap back to the current main conversation workspace
+      // Immediately snap back to the current foreground conversation workspace
+      const fg = this.resolveForegroundTarget();
       const mainCwd =
+        fg.workspacePath ||
         (this.activeContext?.conversationId
           ? extractContextDir(this.conversations[this.activeContext.conversationId])
           : undefined) ||
         extractContextDir(this.activeContext) ||
         this.resolveConversationWorkspace(room.conversationId);
-      if (this.activeContext?.conversationId) {
-        room.conversationId = this.activeContext.conversationId;
+      if (fg.conversationId) {
+        room.conversationId = fg.conversationId;
       }
-      if (mainCwd && room.cwd !== mainCwd) {
-        room.cwd = mainCwd;
+      if (mainCwd && !sameWorkspacePath(room.cwd, mainCwd)) {
+        const normMain = normalizeWorkspacePath(mainCwd) || mainCwd;
+        room.cwd = normMain;
+        room.projectPath = normMain;
         room.codexSessionId = undefined;
+        this.setActiveRoomForProject(room);
       }
     }
 
@@ -1339,14 +1593,30 @@ export class RoundtableStore {
 
   buildStatePayload(opts: {
     roomId?: string;
+    scopeWorkspace?: string;
+    includeAllProjects?: boolean;
+    clientId?: string;
     sinceRevision?: number;
     runningCodexMessageIds: string[];
   }): RoundtableStatePayload {
     this.drainHookInbox();
-    const room = this.getRoom(opts.roomId);
+    const effectiveScope = normalizeWorkspacePath(opts.scopeWorkspace);
+    const room = this.getRoom(opts.roomId, effectiveScope);
+    const roomProj = this.roomProject(room);
+    const isCrossProject = Boolean(effectiveScope && roomProj && !sameWorkspacePath(roomProj, effectiveScope));
+
+    const clientMatchesOwner = (ownerClientId?: string): boolean => {
+      if (!ownerClientId) return true;
+      return Boolean(opts.clientId && opts.clientId === ownerClientId);
+    };
 
     let readyFollowup: RoundtableStatePayload['readyFollowup'] = null;
-    if (room.pendingFollowup && !room.pendingFollowup.triggered) {
+    if (
+      !isCrossProject &&
+      room.pendingFollowup &&
+      !room.pendingFollowup.triggered &&
+      clientMatchesOwner(room.pendingFollowup.ownerClientId)
+    ) {
       const src = room.messages.find((m) => m.id === room.pendingFollowup!.sourceMessageId);
       if (src && src.status === 'done') {
         readyFollowup = {
@@ -1360,8 +1630,18 @@ export class RoundtableStore {
     }
 
     const { readyFor, relay } = this.evaluateRelay(room.id);
+    const relayOwnedByOtherClient = Boolean(
+      relay &&
+        relay.status === 'running' &&
+        relay.ownerClientId &&
+        opts.clientId &&
+        relay.ownerClientId !== opts.clientId,
+    );
     const readyRelay: RoundtableStatePayload['readyRelay'] =
-      readyFor && relay
+      !isCrossProject &&
+      readyFor &&
+      relay &&
+      clientMatchesOwner(relay.ownerClientId)
         ? {
             roomId: room.id,
             relayId: relay.id,
@@ -1385,6 +1665,8 @@ export class RoundtableStore {
         revision: revAfter,
         unchanged: true,
         rooms: [],
+        scopeWorkspace: effectiveScope || roomProj,
+        relayOwnedByOtherClient,
         codexModels: [],
         codexConfigDefaultModel: catalog.defaultModel,
         codexAvailable: Boolean(codexInfo.bin),
@@ -1397,13 +1679,14 @@ export class RoundtableStore {
       };
     }
 
-    const rooms: RoomSummary[] = Object.values(this.store.rooms)
+    const allRoomSummaries: RoomSummary[] = Object.values(this.store.rooms)
       .map((r) => ({
         id: r.id,
         title: r.title,
         updatedAt: r.updatedAt,
         messageCount: r.messages.length,
         conversationId: r.conversationId,
+        projectPath: this.roomProject(r),
         cwd: r.cwd,
         hasRunning:
           r.messages.some((m) => m.status === 'pending' || m.status === 'streaming') ||
@@ -1411,11 +1694,23 @@ export class RoundtableStore {
       }))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
+    let rooms = allRoomSummaries;
+    let otherProjectsRoomCount = 0;
+    if (effectiveScope && !opts.includeAllProjects) {
+      rooms = allRoomSummaries.filter(
+        (r) => sameWorkspacePath(r.projectPath || r.cwd, effectiveScope) || r.id === room.id,
+      );
+      otherProjectsRoomCount = allRoomSummaries.length - rooms.length;
+    }
+
     return {
       revision: revAfter,
       unchanged: false,
       room,
       rooms,
+      scopeWorkspace: effectiveScope || roomProj,
+      otherProjectsRoomCount,
+      relayOwnedByOtherClient,
       codexModels: catalog.models,
       codexConfigDefaultModel: catalog.defaultModel,
       codexAvailable: Boolean(codexInfo.bin),

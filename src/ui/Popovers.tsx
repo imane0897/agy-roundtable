@@ -81,14 +81,26 @@ function useDismiss(ref: React.RefObject<HTMLElement | null>, onClose: () => voi
 interface RoomPopoverProps {
   rooms: RoomSummary[];
   activeRoomId: string;
+  scopeWorkspace?: string;
+  includeAllProjects?: boolean;
+  otherProjectsRoomCount?: number;
+  onToggleAllProjects?: () => void;
   onSelect: (roomId: string) => void;
   onCreate: () => void;
   onClose: () => void;
 }
 
+function normalizeWsSimple(p?: string): string {
+  return (p || '').trim().replace(/\/+$/, '');
+}
+
 export const RoomPopover: React.FC<RoomPopoverProps> = ({
   rooms,
   activeRoomId,
+  scopeWorkspace,
+  includeAllProjects,
+  otherProjectsRoomCount = 0,
+  onToggleAllProjects,
   onSelect,
   onCreate,
   onClose,
@@ -96,10 +108,21 @@ export const RoomPopover: React.FC<RoomPopoverProps> = ({
   const ref = useRef<HTMLDivElement>(null);
   useDismiss(ref, onClose);
 
+  const normScope = normalizeWsSimple(scopeWorkspace);
+  const scopeFolder = normScope ? normScope.split('/').filter(Boolean).pop() || normScope : '';
+  const showFooterToggle = Boolean(onToggleAllProjects && (otherProjectsRoomCount > 0 || includeAllProjects));
+
   return (
     <div className="rt-popover rt-popover-rooms" ref={ref}>
       <div className="rt-pop-head">
-        <span>圆桌房间</span>
+        <span className="rt-pop-head-title">
+          <span>圆桌房间</span>
+          {scopeFolder && !includeAllProjects && (
+            <span className="rt-pop-scope" title={scopeWorkspace}>
+              {scopeFolder}
+            </span>
+          )}
+        </span>
         <button
           type="button"
           className="rt-pop-link"
@@ -114,12 +137,14 @@ export const RoomPopover: React.FC<RoomPopoverProps> = ({
       <div className="rt-pop-list">
         {rooms.map((r) => {
           const isActive = r.id === activeRoomId;
-          const folder = r.cwd.split('/').filter(Boolean).pop() || r.cwd;
+          const roomWs = normalizeWsSimple(r.projectPath || r.cwd);
+          const folder = roomWs.split('/').filter(Boolean).pop() || r.cwd;
+          const isOtherProject = Boolean(normScope && roomWs && roomWs !== normScope);
           return (
             <button
               key={r.id}
               type="button"
-              className={`rt-pop-room ${isActive ? 'is-active' : ''}`}
+              className={`rt-pop-room ${isActive ? 'is-active' : ''} ${isOtherProject ? 'is-other' : ''}`}
               onClick={() => {
                 onSelect(r.id);
                 onClose();
@@ -128,7 +153,8 @@ export const RoomPopover: React.FC<RoomPopoverProps> = ({
               <div className="rt-pop-room-main">
                 <span className="rt-pop-room-title">
                   {r.hasRunning && <span className="rt-live-dot" />}
-                  {r.title}
+                  <span className="rt-pop-room-name-text">{r.title}</span>
+                  {isOtherProject && <span className="rt-pop-room-badge">其他项目</span>}
                 </span>
                 <span className="rt-pop-room-sub tnum">
                   {folder} · {r.messageCount} 条发言
@@ -139,6 +165,19 @@ export const RoomPopover: React.FC<RoomPopoverProps> = ({
           );
         })}
       </div>
+      {showFooterToggle && (
+        <div className="rt-pop-foot">
+          <button
+            type="button"
+            className="rt-pop-foot-btn"
+            onClick={() => onToggleAllProjects?.()}
+          >
+            {includeAllProjects
+              ? '仅显示当前项目房间'
+              : `显示其他项目房间 (${otherProjectsRoomCount})`}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

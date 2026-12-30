@@ -109,6 +109,10 @@ export interface RelayState {
   /** Message ID currently in flight for the latest relay step (prevents duplicate dispatch). */
   inFlightMessageId?: string;
   lastPeerMessageId?: string;
+  /** Ephemeral UI client ID that started/owns this relay (prevents another tab/project from hijacking baton dispatch). */
+  ownerClientId?: string;
+  /** Conversation ID that initiated this relay, when known. */
+  ownerConversationId?: string;
   stopOnConsensus: boolean;
   reason?: string;
   startedAt: string;
@@ -123,6 +127,8 @@ export interface PendingFollowup {
   userPrompt: string;
   sourceMessageId: string;
   targetMessageId: string;
+  /** Ephemeral UI client ID that started this sequential round. */
+  ownerClientId?: string;
   triggered?: boolean;
 }
 
@@ -133,6 +139,8 @@ export interface RoundtableRoom {
   updatedAt: string;
   conversationId?: string;
   boundToConversation?: boolean;
+  /** Canonical project workspace path that owns this room (strict project isolation key). */
+  projectPath?: string;
   cwd: string;
   codexSessionId?: string;
   agyModel?: string;
@@ -149,6 +157,7 @@ export interface RoomSummary {
   updatedAt: string;
   messageCount: number;
   conversationId?: string;
+  projectPath?: string;
   cwd: string;
   hasRunning: boolean;
 }
@@ -166,6 +175,8 @@ export interface RoundtableStoreFile {
   version: 1;
   revision: number;
   activeRoomId: string;
+  /** Last active room ID per canonical project workspace path. */
+  activeRoomByProject?: Record<string, string>;
   rooms: Record<string, RoundtableRoom>;
 }
 
@@ -181,6 +192,12 @@ export interface RoundtableStatePayload {
   unchanged?: boolean;
   room?: RoundtableRoom;
   rooms: RoomSummary[];
+  /** Canonical workspace path currently scoping this panel's rooms list. */
+  scopeWorkspace?: string;
+  /** Number of rooms belonging to other projects (hidden when project-scoped). */
+  otherProjectsRoomCount?: number;
+  /** True when the active relay belongs to another open panel tab (prevents cross-tab baton hijack). */
+  relayOwnedByOtherClient?: boolean;
   codexModels: CodexModelOption[];
   codexConfigDefaultModel?: string;
   codexAvailable: boolean;
